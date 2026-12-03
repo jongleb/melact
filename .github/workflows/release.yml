@@ -37,7 +37,7 @@ jobs:
           ocaml-compiler: "5.5"
       - run: opam install . --deps-only --yes
       - run: opam install dune-release --yes
-      - uses: davesnx/dune-release-action@v0.5.0
+      - uses: davesnx/dune-release-action@v0.8.0
         with:
           packages: melhole,melact,melact-ppx,meltea,meltea-ppx
           changelog: ./CHANGELOG.md
