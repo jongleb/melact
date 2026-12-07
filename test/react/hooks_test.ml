@@ -166,6 +166,30 @@ let order () =
       else ignore (React.useState second_key (fun () -> 0));
       View.empty)
 
+let repeat_def = Component.make ~name:"Repeat"
+let repeat_count_key = Hook.key ()
+let repeat_ref_key = Hook.key ()
+let repeat_after_key = Hook.key ()
+let set_repeat = ref (fun (_ : int * int -> int * int) -> ())
+
+(* One call site of useRef in a loop, as code that opts out of the order check writes it: its count
+   is the first half of the state, the second only makes it render again, and [`Trailed] adds a hook
+   after the loop. *)
+let repeat ending =
+  Instance.component repeat_def [||] (fun () ->
+      let (count, _), set = React.useState repeat_count_key (fun () -> (3, 0)) in
+      set_repeat := set;
+      let renders =
+        List.map
+          (fun _ ->
+            let seen = React.useRef repeat_ref_key 0 in
+            seen.current <- seen.current + 1;
+            seen.current)
+          (List.init count Fun.id)
+      in
+      (match ending with `Trailed -> ignore (React.useRef repeat_after_key 0) | `Last -> ());
+      View.text (String.concat "," (List.map string_of_int renders)))
+
 let eager_def = Component.make ~name:"Eager"
 let eager_key = Hook.key ()
 
@@ -333,5 +357,28 @@ let () =
           let _ = fresh (order ()) in
           !flip (fun _ -> true);
           expect (fun () -> Instance.flush ()) |. to_throw "different order");
+      test "give a hook called a constant number of times in a loop its own slots on every render" (fun () ->
+          let root, _ = fresh (repeat `Trailed) in
+          !set_repeat (fun (count, renders) -> (count, renders + 1));
+          Instance.flush ();
+          !set_repeat (fun (count, renders) -> (count, renders + 1));
+          Instance.flush ();
+          expect (inner_html root) |. to_be "3,3,3");
+      test "reject a loop of hooks that runs more times before another hook" (fun () ->
+          let _ = fresh (repeat `Trailed) in
+          !set_repeat (fun (_, renders) -> (4, renders));
+          expect (fun () -> Instance.flush ()) |. to_throw "different order");
+      test "reject a loop of hooks that runs fewer times before another hook" (fun () ->
+          let _ = fresh (repeat `Trailed) in
+          !set_repeat (fun (_, renders) -> (2, renders));
+          expect (fun () -> Instance.flush ()) |. to_throw "different order");
+      test "reject a loop of hooks that runs more times at the end of the component, as React does" (fun () ->
+          let _ = fresh (repeat `Last) in
+          !set_repeat (fun (_, renders) -> (4, renders));
+          expect (fun () -> Instance.flush ()) |. to_throw "more hooks");
+      test "reject a loop of hooks that runs fewer times at the end of the component, as React does" (fun () ->
+          let _ = fresh (repeat `Last) in
+          !set_repeat (fun (_, renders) -> (2, renders));
+          expect (fun () -> Instance.flush ()) |. to_throw "fewer hooks");
       test "reject a component that sets its own state on every render, as React does" (fun () ->
           expect (fun () -> fresh (eager ())) |. to_throw "too many re-renders"))

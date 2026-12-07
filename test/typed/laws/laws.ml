@@ -565,12 +565,12 @@ let clone_source (tree, site) =
     [
       "module React = struct";
       "  type element";
-      "  let null : element = Obj.magic 0";
+      "  let (null [@melact.flows [ (null, result) ]]) : element = Obj.magic 0";
       "  let clonable (make : unit -> element) : element = make ()";
       "  let cloneElement (element : element) (_ : 'props) : element = element";
       "  module Children = struct let only (element : element) : element = element end";
       "end";
-      "let unknown () = React.null";
+      "let unknown () : React.element = Obj.magic 0";
       "let pick flag element = if flag then element else React.null";
       "let makeProps ~(children : React.element) ~(trigger : React.element) ~(flag : bool) ~(n : int) () =";
       (match site with
@@ -627,12 +627,12 @@ type given =
   | Given_null  (** [React.null], which [Children.map] and [toArray] skip. *)
   | Given_bound of given
   | Given_either of given * given
-  | Given_clone of given  (** [React.cloneElement …], whose result a clone can clone again. *)
+  | Given_clone of given  (** [React.cloneElement …], whose result a clone can clone again, whatever it clones. *)
   | Given_picked of given  (** [pick flag …]: a function of the file that returns its argument or [React.null]. *)
   | Given_wrapped of given  (** [wrap …]: a function of the file that returns something else. *)
   | Given_rendered of given  (** [render (Some 1) (fun _ -> …)]: a function of the file that returns what its callback does, or [React.null]. *)
   | Given_forwarded of given  (** [forward (Some 1) (fun _ -> …)]: a function of the file that returns what [render] does. *)
-  | Given_named of given  (** [render (Some 1) made], with the callback bound by [let] and given by name. *)
+  | Given_named of given  (** [render (Some 1) made], with the callback bound by [let], which is followed into what it returns. *)
 
 let given =
   let open Gen in
@@ -681,11 +681,11 @@ let caller_source (tree, placement) =
     [
       "module React = struct";
       "  type element";
-      "  let null : element = Obj.magic 0";
+      "  let (null [@melact.flows [ (null, result) ]]) : element = Obj.magic 0";
       "  let clonable (make : unit -> element) : element = make ()";
       "  let cloneElement (element : element) (_ : 'props) : element = element";
       "end";
-      "let unknown () = React.null";
+      "let unknown () : React.element = Obj.magic 0";
       "let pick flag element = if flag then element else React.null";
       "let wrap (element : React.element) = ignore element; unknown ()";
       "let render option f = match option with Some value -> f value | None -> React.null";
@@ -702,8 +702,10 @@ let caller_expected (tree, _) =
     match tree with
     | Given_unknown -> `Unknown
     | Given_label | Given_literal | Given_null -> `Known
-    | Given_bound inner | Given_clone inner | Given_picked inner | Given_rendered inner | Given_forwarded inner -> unknown inner
-    | Given_wrapped _ | Given_named _ -> `Unknown
+    | Given_bound inner | Given_picked inner | Given_rendered inner | Given_forwarded inner | Given_named inner -> unknown inner
+    (* A clone's result carries what a clone needs; the element it clones is reported at that clone. *)
+    | Given_clone _ -> `Known
+    | Given_wrapped _ -> `Unknown
     | Given_either (yes, no) -> ( match (unknown yes, unknown no) with `Known, `Known -> `Known | (`Known | `Unknown), (`Known | `Unknown) -> `Unknown)
   in
   match unknown tree with `Unknown -> 1 | `Known -> 0
@@ -752,4 +754,184 @@ let clone_laws =
           (clone_found case));
   ]
 
-let () = exit (QCheck_base_runner.run_tests ~verbose:true (mutability_laws @ component_laws @ clone_laws))
+(** Where an element a generated clone may be given comes from, through values the exact trace does not follow. *)
+type carried =
+  | Carried_label of string  (** A labelled parameter of the component: [children] or [trigger]. *)
+  | Carried_literal
+  | Carried_unknown  (** [Obj.magic 0], an element of no known creation site. *)
+  | Carried_null
+  | Boxed of carried  (** Into a variant and out of it by [match]. *)
+  | Paired of carried * carried  (** Into a tuple, out by [fst], which the analysis does not tell from [snd]. *)
+  | Listed of carried list  (** Into a list, out by [List.hd]. *)
+  | Stored of carried * carried  (** Into a [ref] cell, written over with [:=], out by [!]. *)
+  | Helped of carried  (** Into a record by a function of the file, out by its field. *)
+
+(** Where the generated component clones what it carries. *)
+type carrier =
+  | Cloned_here  (** [React.cloneElement] in the component. *)
+  | Decorated  (** Given to [decorate], a function of the file that clones its parameter. *)
+
+let carried =
+  let open Gen in
+  sized_size (int_bound 4)
+  @@ fix (fun carried size ->
+         let leaves =
+           [
+             map (fun label -> Carried_label label) (oneof_list [ "children"; "trigger" ]);
+             pure Carried_literal;
+             pure Carried_unknown;
+             pure Carried_null;
+           ]
+         in
+         match size with
+         | 0 -> oneof leaves
+         | _ ->
+             let smaller = carried (size / 2) in
+             oneof
+               (leaves
+               @ [
+                   map (fun inner -> Boxed inner) smaller;
+                   map2 (fun first second -> Paired (first, second)) smaller smaller;
+                   map (fun items -> Listed items) (list_size (int_range 1 3) smaller);
+                   map2 (fun first second -> Stored (first, second)) smaller smaller;
+                   map (fun inner -> Helped inner) smaller;
+                 ]))
+
+let carried_case = Gen.pair carried (Gen.oneof_list [ Cloned_here; Decorated ])
+
+let carried_source (tree, carrier) =
+  let rec written tree =
+    match tree with
+    | Carried_label label -> label
+    | Carried_literal -> "(React.clonable (fun () -> React.null))"
+    | Carried_unknown -> "(Obj.magic 0 : React.element)"
+    | Carried_null -> "React.null"
+    | Boxed inner -> Printf.sprintf "(match Box %s with Box inner -> inner)" (written inner)
+    | Paired (first, second) -> Printf.sprintf "(fst (%s, %s))" (written first) (written second)
+    | Listed items -> Printf.sprintf "(List.hd [ %s ])" (String.concat "; " (List.map written items))
+    | Stored (first, second) -> Printf.sprintf "(let cell = ref %s in cell := %s; !cell)" (written first) (written second)
+    | Helped inner -> Printf.sprintf "(help %s).held" (written inner)
+  in
+  String.concat "\n"
+    [
+      "module React = struct";
+      "  type element";
+      "  let (null [@melact.flows [ (null, result) ]]) : element = Obj.magic 0";
+      "  let clonable (make : unit -> element) : element = make ()";
+      "  let cloneElement (element : element) (_ : 'props) : element = element";
+      "end";
+      "type box = Box of React.element";
+      "type held = { held : React.element }";
+      "let help element = { held = element }";
+      "let decorate element = React.cloneElement element ()";
+      "let makeProps ~(children : React.element) ~(trigger : React.element) ~(flag : bool) () =";
+      "  ignore flag;";
+      (match carrier with
+      | Cloned_here -> Printf.sprintf "  React.cloneElement %s ()" (written tree)
+      | Decorated -> Printf.sprintf "  decorate %s" (written tree));
+    ]
+
+let carried_expected (tree, _) =
+  let rec leaves tree =
+    match tree with
+    | Carried_label label -> [ `Label label ]
+    | Carried_literal -> [ `Literal ]
+    | Carried_unknown | Carried_null -> [ `Unknown ]
+    | Boxed inner | Helped inner -> leaves inner
+    | Paired (first, second) | Stored (first, second) -> leaves first @ leaves second
+    | Listed items -> List.concat_map leaves items
+  in
+  let found = leaves tree in
+  ( (match List.mem `Unknown found with true -> `Reported | false -> `Clonable),
+    List.sort_uniq String.compare (List.filter_map (fun leaf -> match leaf with `Label label -> Some label | `Literal | `Unknown -> None) found),
+    List.length (List.filter (fun leaf -> leaf = `Literal) found) )
+
+let carried_found ((_, carrier) as case) =
+  let structure = Ppxlib.Parse.implementation (Lexing.from_string (carried_source case)) in
+  let binding =
+    List.find_map
+      (fun item ->
+        match item.Ppxlib.pstr_desc with
+        | Pstr_value (_, [ ({ pvb_pat = { ppat_desc = Ppat_var { txt = "makeProps"; _ }; _ }; _ } as binding) ]) -> Some binding
+        | _ -> None)
+      structure
+  in
+  Option.bind binding (fun binding ->
+      Melact_ppx.Cloned.components := [ (binding.pvb_loc, "makeProps") ];
+      Option.map
+        (fun file ->
+          let plain = Melact_ppx.Cloned.plain file in
+          let clones = ref [] and arguments = ref 0 in
+          (object
+             inherit Ppxlib.Ast_traverse.iter as super
+
+             method! expression expression =
+               (match expression.pexp_desc with
+               | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Ldot (Lident "React", "cloneElement"); _ }; _ }, _) ->
+                   clones := expression.pexp_loc :: !clones
+               | Pexp_ident { txt = Ldot (Lident "React", "unclonableArgument"); _ } -> incr arguments
+               | _ -> ());
+               super#expression expression
+          end)
+            #structure
+            (Melact_ppx.Cloned.flagged file structure);
+          let all_plain = List.for_all (fun at -> List.exists (fun other -> Ppxlib.Location.compare at other = 0) plain) !clones in
+          ( (match (carrier, all_plain, !arguments) with
+            | Cloned_here, true, 0 | Decorated, true, 0 -> `Clonable
+            | Cloned_here, false, 0 | Decorated, true, 1 -> `Reported
+            | (Cloned_here | Decorated), (true | false), _ -> `Inconsistent),
+            Melact_ppx.Cloned.labels file binding.pvb_loc,
+            List.length (List.sort_uniq Ppxlib.Location.compare (Melact_ppx.Cloned.kept file)) ))
+        (Melhole_typed.File.of_structure structure))
+
+let may_laws =
+  let print (standing, labels, literals) =
+    Printf.sprintf "%s [%s] %d literals"
+      (match standing with `Clonable -> "plain" | `Reported -> "reported" | `Inconsistent -> "inconsistent")
+      (String.concat "; " labels) literals
+  in
+  [
+    Test.make ~count:400
+      ~name:
+        "May-analysis: through variants, tuples, lists, ref cells and helpers of the file, a clone is plain exactly when no \
+         element may come from where none is clonable, and every label and literal that may reach it is recorded"
+      ~print:(fun case ->
+        carried_source case ^ "\nexpected " ^ print (carried_expected case) ^ ", found "
+        ^ Option.fold ~none:"nothing" ~some:print (carried_found case))
+      carried_case
+      (fun case -> carried_found case = Some (carried_expected case));
+    Test.make ~count:1
+      ~name:
+        "May-analysis: a caller of the file that gives an element of no known origin to a label only the may-analysis finds \
+         cloned is reported, and its literal is not"
+      Gen.unit
+      (fun () ->
+        let source =
+          String.concat "\n"
+            [
+              "module React = struct";
+              "  type element";
+              "  let (null [@melact.flows [ (null, result) ]]) : element = Obj.magic 0";
+              "  let clonable (make : unit -> element) : element = make ()";
+              "  let cloneElement (element : element) (_ : 'props) : element = element";
+              "end";
+              "let through children = [| children |]";
+              "let cloningProps ~(children : React.element) () = React.cloneElement (through children).(0) ()";
+              "let made () : React.element = Obj.magic 0";
+              "let callerProps ~(flag : bool) () =";
+              "  if flag then cloningProps ~children:(made ()) () else cloningProps ~children:(React.clonable (fun () -> React.null)) ()";
+            ]
+        in
+        let structure = Ppxlib.Parse.implementation (Lexing.from_string source) in
+        Melact_ppx.Cloned.components :=
+          List.filter_map
+            (fun item ->
+              match item.Ppxlib.pstr_desc with
+              | Pstr_value (_, [ ({ pvb_pat = { ppat_desc = Ppat_var { txt = ("cloningProps" | "callerProps") as name; _ }; _ }; _ } as binding) ]) ->
+                  Some (binding.pvb_loc, name)
+              | _ -> None)
+            structure;
+        Option.map (fun file -> List.length (Melact_ppx.Cloned.whole file).misses) (Melhole_typed.File.of_structure structure) = Some 1);
+  ]
+
+let () = exit (QCheck_base_runner.run_tests ~verbose:true (mutability_laws @ component_laws @ clone_laws @ may_laws))

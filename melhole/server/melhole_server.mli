@@ -11,11 +11,11 @@ type child
 
 val empty : child
 val text : string -> child
-val list : child list -> child
+val list : child list -> child [@@melact.flows [ (0, result); (list, result) ]]
 
 (** Children as a JavaScript array is rendered by React: each one at its own position, which
     React's [useId] numbers. *)
-val array : child array -> child
+val array : child array -> child [@@melact.flows [ (0, result); (list, result) ]]
 
 val element : (writer -> unit) -> child
 val write : writer -> child -> unit

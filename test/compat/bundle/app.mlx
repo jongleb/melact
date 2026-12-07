@@ -48,8 +48,11 @@ module XAxis = struct
   external make : dataKey:string -> React.element = "XAxis" [@@mel.module "recharts"] [@@react.component]
 end
 
+(* Named for an island by [@melact.engine island], as a component of recharts bound apart from the others would be:
+   the same engine -foreign-engine island gives. *)
 module YAxis = struct
-  external make : allowDecimals:bool -> React.element = "YAxis" [@@mel.module "recharts"] [@@react.component]
+  external make : allowDecimals:bool -> React.element = "YAxis"
+  [@@mel.module "recharts"] [@@react.component] [@@melact.engine island]
 end
 
 (** The colours palette.js holds. *)

@@ -686,6 +686,37 @@ there is then reported by the OCaml type checker itself, which resolves it throu
 (`module R = React`, `open React`). It is a warning, not an error, so reason-react code that bends
 the rule still compiles.
 
+A project that builds with alerts as errors (`-alert @all`) and calls a hook in a loop on purpose,
+the same number of times on every render, opts that site out with the attribute it already writes
+for react-rules-of-hooks-ppx, `[@disable_order_of_hooks]`. On an expression it turns the alert off
+for everything the expression holds, the hook call itself (`(React.useRef Js.Nullable.null
+[@disable_order_of_hooks])`) or anything around it; on a `let` it covers the bound value; on the
+`[@react.component]` binding it covers the whole body. `melact-ppx` leaves the attribute in place,
+so react-rules-of-hooks-ppx still reads it whichever of the two runs first (it reads the source as
+written, in its lint pass), and the compiler ignores it as any attribute it does not know. Only the
+call and the `let` satisfy react-rules-of-hooks-ppx too, so write it there in code checked by both.
+
+The whole project opts out with the rewriter's flag, `-hook-order unchecked` (the default is
+`checked`): the alert then stays off in every file. Passing `-alert -hook` to the compiler cannot do
+this, because the file itself turns the alert off and back on, and an alert attribute in the code
+wins over the command line; nor can `melact-ppx` restore the command line's state in the branches,
+since OCaml has no attribute for that. Marking each allowed call instead would put the alert on
+every hook it does not recognise as one, through an alias, at the top of a component.
+
+A site that opts out is not unchecked at run time. Hooks keep their slots in call order, and each
+slot holds the key of its call site: a loop of constant length gets one slot per iteration on every
+render. A loop whose count changes fails the render. A hook after the loop finds a slot of another
+call site ("hooks were called in a different order"), and at the end of the component the render
+counts its hooks against the last one that ran to its end, as React does ("called more hooks" or
+"fewer hooks than in its previous render").
+
+`makeProps` is a function, not reason-react's `external … [@@mel.obj]`, and that makes it stricter
+in one place. In an `external`, each `_` and each anonymous row such as `[> base ]` in the
+type is a variable of its own, so reason-react's `makeProps` does not tie a prop's argument to the
+field of the props object: a component whose body closes `[> base ]` to `base` still
+takes any other tag from its callers. `melact-ppx` keeps the annotation the user wrote on both, and
+reports such a call as a type error.
+
 ## Fields an update changes
 
 `meltea-ppx` reads `update` the way Svelte 4 reads assignments. For every message it finds which
@@ -1719,6 +1750,212 @@ calls, `React.null`, `let`, `if` and clones: it is reported exactly when a leaf 
 `Unclonable` has the team's shapes, with helpers of another module (`Render`) and of the same file, returning an
 argument, one of two or a new element; the laws include helpers of the file that pick their argument or not. Mutants that report checked elements, do not skip `null`, do not follow a
 clone's result or memoized JSX, or do not wrap, each fail them.
+
+### What may reach a clone
+
+The trace above answers one question exactly: is every element given here clonable? A clone it cannot trace used to
+record nothing, so an element that went through a helper, a fold, a variant or an array filled by `push` before its
+clone left the label out of the fact, its callers compiled plain literals, and the clone threw in the browser. For
+what the exact trace leaves untraced, a second analysis over the typed tree (`Reach`) answers the other question,
+where an element may come from, and over-approximates where that is safe: an extra label only costs callers a
+clonable literal and a check.
+
+Every value whose type can hold an element has nodes in a graph: what can be read from it and, when its type lets
+anything be put into it (a function, an array, a mutable field, a type the analysis cannot see inside), what is put.
+A binding, a `match`, a projection, a construction of a tuple, a list, a variant or a record, a branch and a closure
+are edges; a mutable value's nodes are joined, so `Belt.Array.push acc child` then `acc[0]` is followed. The
+elements that come out of a function are the elements it returns, not those it puts into its parameters: what it
+writes into what it is given has nodes of its own, which reach the values a call hands it (the arguments of a local
+call, and the argument a function of another module hands the callback where its fact or type moves elements from
+the callback into that argument), and never its result. So a callback that gives a field of its record parameter to a
+component, which may put anything into it, does not make what it returns unknown, while an array a local function or
+a `Belt.Option.forEach` callback fills by `push` still holds what they push. A function given as an argument reaches
+its parameter as what it returns and writes together, which a parameter cannot tell apart. The direction matters: rendering an element into a template gives the template elements of no known origin, which do not
+flow back into the element. Origins are the component's labels, the function's parameters and what its caller puts
+into its result, the file's JSX literals compiled clonable, clones' results, `React.null` and unknown elements: a
+value of another module or of this one at the top level, JavaScript, an element a call builds.
+
+A call is followed by what is known of the function. One of the file has a summary, iterated to a fixpoint over the
+file: which parameters may reach a clone, which flow into the result or into another parameter (a function it calls,
+an array it fills), which receive unknown elements. A function of another module has the same summary as a fact in
+its `.cmi`, where its type alone says less: `[@melact.flows [(0, result); (2, clone); (unknown, result)]]`, a list of
+`(source, target)` with sources a position, `items` of a position (`items 0`: the elements the argument contains, what
+reading its elements' `props.children` yields where they are fragments, theirs and so on; an element stored in another
+prop of an element, or a child of a host or component element, is not among them), `read` of a position (`read 0`:
+the elements read out of the argument as `React.Children.toArray` reads them, every origin of the argument but a
+`list`, see below), `result` (what a caller puts into the result later), `unknown`,
+`null` or `list` (a new element made of what else flows there, as its items, which `React.Children` reads through and
+which is never clonable itself), and targets a position, `result` or `clone`. A function with neither is read by its type, by parametricity:
+an element in its result can only be one of its arguments' when every element-holding part of the result is a type
+variable that occurs in an argument; a type variable the arguments do not have, `React.element` or a type it cannot
+see into in the result (or in what it gives a function it is given) adds unknown elements there, and links every
+argument to it. So `Belt.Array.keep`, `Array.reduce`, `List.rev`, `Option.map` or `fst` need no name, and `Obj.magic`
+is unknown. An `external` that reads a field of the one `React.element` it is given is a projection of that element,
+not a new one: before melange-ppx encodes an implementation's externals, melact-ppx keeps the path a `[@mel.get]`
+reads under its `[@mel.scope]`s as `[@melact.get ["props"; "children"]]`, and the analysis reads `type`, `key`, `ref`
+and `props` as holding no element, and `props.children` as the elements the argument contains, `(items 0, result)`:
+not the argument, and not unknown. Any other getter, and one declared only in an interface, is read by its type.
+What an element contains is what `React.Children` and a flatten read from it, the children of a fragment, and follows
+where it comes from: a parameter's elements contain `items` of it; what a label's elements contain, and what a caller
+later puts into the result, the callers answer for with the label or the result; a fragment literal compiled clonable
+(its `make` returns what `React.Fragment.make` makes, keyed by `React.keyed` or not, through `let`, a sequence or a
+lambda) contains the children its `make` builds; any other JSX literal compiled clonable, a host or a component
+element, contains nothing: `cloneElement` clones the element it is given, not the elements stored in its props
+or its children, which stay the same values, and only a fragment answers `props.children`; `null`
+and a list contain nothing of their own; anything else, an element of another module or of JavaScript, contains
+unknown elements. So a child-flattening helper, which keeps an element or, when its `type` is
+`Fragment`, reads its `props.children` again, records `[(0, result); (items 0, result)]`: a caller that clones its
+result must give elements that are clonable and contain clonable elements. In a fact, a literal the file compiles
+clonable stands for what its `make` builds, the elements it contains included; a fragment the file does not compile
+clonable (a literal whose `make` returns what `React.Fragment.make` makes, keyed by `React.keyed` or not) stands for
+its children, which code that flattens it, or a clone through its key, reaches; any other literal of the file is
+`unknown` to another file. So a keyed-fragment list helper, whose keyed fragments its module nominates (it clones
+elsewhere) but does not clone, records `[(null, result); (list, result); (0, 2); (0, 3); (1, result); (3, result)]`:
+the elements the callback makes, not `unknown`. A binding whose body is a value, `let same = React.array`, carries that
+value's fact into its own `.cmi` (the fact the file derives for a function of the file, or the one written on a value
+of another module, `[@melact.passes]` included), and a function of the file that calls it is summarized through it. A
+`[@melact.passes]` fact is exact about the result and replaces what
+the type or a summary says of it, without unknown; written on a binding or an `external` of an implementation file,
+`let[@melact.passes [0]] f x = …` or `… [@@melact.passes [0]]`, the compiler moves it onto the name, where the `.cmi`
+keeps it. Melact's own interfaces carry such facts: `React.Children.*`; `React.null` (`null`); `React.array`,
+`React.list` and `Melhole.View.list` (`(0, result); (list, result)`); `React.of_child`, `React.to_child`,
+`Melhole.View.with_key`, `React.keyed` and `React.Fragment` (what they are given, nothing new), so a fragment that only
+gives an element a key passes the element on; `React.overriding` and `overriding_optional` (nothing: the props a clone
+gives are its own, as for the clone's props themselves); and the cells `Melact_runtime.Memo` keeps memoized values in,
+which move no element; `Memo.kept` at a site is taken for the value the same site's `Memo.store` puts there.
+A list is a wrapper `React.Children` reads through, never an element a clone receives. `(0, result)` says the
+result's elements are the argument, a list included; `(read 0, result)` says they are what is read out of it: every
+origin of the argument but `list`. `React.Children.toArray` is the function that reads, and its fact says so:
+`[@melact.flows [(read 0, result)]]`, in place of the `[@melact.passes [0]]` that made the list an element of its
+result. A call of a function whose fact or summary has `(read N, …)` reads argument N out on the way, and the
+summary of a function of the file records `(read K, result)` where the elements of its result were read out of its
+argument K, through `toArray` or through a function whose own fact reads, and `(K, result)` only where some path
+hands the argument on without reading it; where both happen it records both. So a child-flattening helper records
+`(read 0, result)`, and so does a function of another file that calls it on its `children`, so such a function
+given a list `React.array` makes hands a clone the items, not the list, across the `.cmi`. The
+exact trace names `toArray` itself and follows elements through it as before; a function that returns `toArray x`
+also gets `[@melact.passes [0]]` from the exact trace, and `passes`, which follows elements, not the list around
+them, does not replace a `(read 0, result)` with `(0, result)`, in the file or in the `.cmi`. What callers prove
+clonable of argument K (`(K, clone)`) holds of what is read out of it. The rule comes from the fact, never from the
+type or the name: a function that returns its argument in an array (`[| x |]`) has `(0, result)` and passes the list
+on, as `of_child`, `to_child`, `React.Children.only`, `React.keyed` and `React.Fragment` do, and a list cloned with
+nothing reading it out stays unclonable.
+
+The analysis decides only what the exact trace left untraced. A label that may reach a clone joins the component's
+`[@melact.cloned]` fact when its callers can give it elements, as the exact trace decides: its type is `React.element`,
+an array, a list or an option of them, or a type variable. A label of any other type never joins, whatever the
+analysis of the functions it is given to lets reach a clone: a component that gives its `editor` label, of an
+abstract type, to a function of each item in the callback of a keyed-fragment list helper would make a caller's
+`React.unclonable` around that editor fail to typecheck. A
+parameter that may reach one joins the function's `[@melact.flows]` fact; a literal that
+may reach one stays clonable. A clone whose elements may come only from labels, parameters, literals and clones, and
+at least one of the first three, is a plain `React.cloneElement`: callers carry the responsibility. One some element of
+which may be unknown or `null` stays `cloneElementUntraced`, labels and literals recorded all the same. A caller that
+gives a function of this file or another one, called or as a value, an element that may be unknown where it may reach
+a clone is reported by `React.unclonableArgument`, whose alert is `unclonable`. A caller that gives a component's
+cloned label an element the exact trace cannot see (the labels the may-analysis adds included: the exact scan of the
+file is run again with them) is reported by `React.unclonable` unless the may-analysis finds that the element may come
+only from labels, parameters, literals, clones, `null` and lists of them; a list or `null` is what `React.Children`
+reads through or skips, and given to a component that clones the label itself, without `React.Children`, it fails
+under React too. A memoized element is told by the value its cell stores, since every element a component's hooks
+memoize shares the location of the cell. A value given to the label is checked element by element only when it is an
+array written there or given to a function whose fact makes its result a list of the array's elements
+(`(0, result); (list, result)`, as `React.array`): `wrap [| <em /> |]` is checked as a whole. A parameter or label counts as the callers'
+responsibility only where they see the fact: when the file has an interface whose `val` lacks it, or the function is
+in a functor's body, it is unknown. A module packed as a first-class value, `(module Page)`, is called through its
+package type: where a function of it leaves elements it clones to its callers (a `clone` flow or `[@melact.cloned]`
+labels) and the same value of the package type lacks that fact, the packing is reported, `React.unclonableModule ();
+(module Page)`, whose alert is `unclonable`; a package type that carries the fact is not. A module given to a functor
+or constrained by a signature (`(M : S)`, `module X : S = M`) is not checked yet. The untyped pass only nominates: in a file that clones or uses a function whose
+fact clones, every literal written as a value (not what a component renders, not a child or a prop of a literal) and
+every label of its components are compiled both ways, and the typed pass keeps the clonable form where a fact or the
+analysis needs it; without `-typed` they all stay clonable. In any other file it nominates what its trace sees reach a
+clone. That trace runs over the whole file before the rewrite, with the functions the file binds earlier as sources (a
+function of a module of the file by the path it is called by, a later binding shadowing an earlier one), so a call of
+one given to a label another file's component clones is followed into the literals the function returns, which the
+rewrite of the caller would reach too late; and it follows a fragment into its items, which `React.Children` and code
+that flattens it read through it. A function whose result reaches no clone keeps its literals plain, and a function
+of another file is not followed: its fact says what it returns.
+
+Laws: in `test/typed/laws`, random elements from labels, literals, unknown values and `null` through variants,
+tuples, lists, `ref` cells and helpers of the file reach a clone or a function that clones: the clone is plain exactly
+when no leaf is unknown or `null`, the call is reported otherwise, and every label and literal is recorded; a caller of
+the file is reported for a label only the may-analysis finds cloned. `test/team` `Shape` (a menu's children, folded
+into variants, cloned by another function, a label through a variant alone and a caller in another file), `Across` and
+`Decorated` (helpers and a cloning function of other modules), `Pushed` (an accumulator filled by `push`) and
+`Passed` (facts written by hand) against reason-react on React 18, with their compiled clones read; `Untraced` stays
+untraced, labels recorded, and reports a call; `Hidden` is plain only where its `.rei` says so. Mutants that do not
+follow constructions, do not read another module's fact, take every type as parametric, do not join a mutable value's
+nodes, take unknown for clonable, ignore `[@melact.passes]`, drop the caller's report, ignore the interface, nominate
+no more literals, do not scan callers again, do not see through memo cells, or forget a function's summary each fail
+them.
+
+Two run-time rules make what the analysis accepts in a cloned label clonable. `React.Children` reads a list whose
+children all have keys as those children themselves (`View.list` used to rebuild a `with_key` wrapper for each, which
+carried no clone), so a keyed literal stays clonable through `toArray` and `map`. And `React.cloneElement` of an element
+that is not clonable itself but only keys another, as a keyed `React.Fragment` does under Melact (it renders its child),
+clones what it keys and keys the result the same, as React keeps a clone's key.
+
+Melact's elements are views, not React's `{ type, props }` objects, and only fragments answer those fields, since a
+fragment is the element whose identity code tests to unwrap it: `React.Fragment.make` shows its children as a new
+element whose `type` is `Symbol.for("react.fragment")`, the value of `[@mel.module "react"] external fragment =
+"Fragment"` under React 18, React 19 and melact.compat, and whose `props.children` are the children. As React's, a
+clone of a fragment is a fragment: the children's clone is not kept on it, and it has its own, which builds a fragment
+again, with the clone's `children`, if it gives them, as its children and every other prop on the fragment, none
+reaching the children. JSX writes `key=` on a component through `React.keyed`, which keeps a keyed fragment a fragment
+and gives the keyed wrapper no clone of its own: a clone of it goes through the key to the fragment. No other element
+has a `type`, and host and component elements carry nothing more. So code that unwraps fragments by their `type` before
+cloning, as a menu does through a child-flattening helper, clones the elements inside, as under React, and code
+that clones a fragment without unwrapping it puts the props on the fragment, where React loses them too. A fragment
+compiled clonable because its file clones it is cloned through its literal, with the same result; `cloneElement` is
+unchanged.
+
+`test/team` covers these against reason-react on React 18: `Flattened` given a fragment, an element from
+`Optional.renderDefaultNull`, `React.array` of keyed literals written in place and mapped, and `Optional.keyed`, a
+helper of another module that fills an array with keyed fragments around what its callback makes; `Flattened.flatten`
+has no fact written by hand and records `(items 0, result)` from its getters and `(read 0, result)` from
+`toArray`; `Opened`, which clones each element `toArray`, `Flattened.flatten` and `Reading.items` (a function of
+another file that returns `toArray` of its labelled argument, whose `.cmi` fact is `(read 0, result)`) read out of
+`React.array` of literals: nothing is reported and every literal gets the props; `Unopened`, not mounted, whose clones
+of such a list directly, through `React.Children.only` and through a function that returns it in an array all stay
+`cloneElementUntraced`; `Unwrapped`, which clones what
+`Flattened.flatten` of another file returns, given `Keyring.keyed`, keyed fragments of a module that clones them itself
+and so compiles them clonable, around elements a callback makes: the inner elements get the clone's props, its clones
+are plain and nothing is reported; `Unflattened`, which clones what `React.Children.toArray` gives without
+flattening, given `Optional.keyed`: the props stay on the fragments and the inner elements do not get them;
+`Listing.keyed`, a keyed-fragment list helper in a module that nominates every literal but clones none of its
+fragments, flattened and cloned by `Flattened`, and `Same.same = React.array` with `Same.sameList` calling it, given to `Flattened`: their
+facts carry the callback and the array, nothing is reported and the inner elements get the props; `Toggled`, whose
+callback gives a label of an abstract type to a function of each item, compiles only because that label is not
+cloned; `Linked`, whose callback gives a field of its record parameter to a
+component label, and `Workspaces`, whose callback returns a fragment of a function of the
+same file that does so and a divider, both through `Listing.keyed` into `Flattened`: nothing is reported and the inner
+elements get the props, since what is put into the record is not among the callback's elements; `Filled`, an array a
+local function and a `Belt.Option.forEach` callback fill by writing into their parameter, cloned: what they push is
+compiled clonable; `Hinted`, in a file that neither clones
+nor names a value whose fact clones, gives calls of functions of the file that return JSX to `Flattened`, directly
+and inside a fragment: their literals are compiled clonable and get the props, and those of a function rendered as is
+stay plain (`test/ppx/nominated.t` shows, without `-typed`, that they are not nominated at all); `Contents`, as a
+caller gives a flattening function items whose props and children are unknown, gives a host
+literal and a component literal that hold what `Contained.opaque` (JavaScript to the analysis) returns, and a
+`React.Fragment` of its label, to `Contained.titled`, which flattens and clones: nothing is reported, the outer
+elements and the fragment's child get the title; `Unclonable` a fragment
+the hooks memoize and `Render.boxed [| … |]`, reported; `Untraced.Listed`, a clone a list may reach, untraced; `Packed`
+the packing of `Paged` under a package type without its fact, reported once. Mutants that drop the acceptance, take a
+list for unclonable in a label or clonable in a clone, drop the facts on `React.null`, `of_child`, `View.list`,
+`React.array`, `with_key`, `Fragment.make` or `Fragment.makeProps`, locate a memoized element by its cell, split any
+call's array, ignore the package type's facts or report no packing, or clone no key through, each fail them; so do a
+fragment without its `type` (the inner elements lose the props), a getter of `props.children` read by its type
+(`Flattened` and `Unwrapped` untraced), a fragment that keeps its children's clone (`Unflattened`'s inner elements get
+the props), a fragment the file does not compile clonable exported as `unknown` (`Main` and `Toggled` report
+`Listing.keyed`), a value bound to a value without its fact or read by its type in its file (`Main` reports `Same.same`
+or `Same.sameList`), a label of any type joining `[@melact.cloned]` (`Main` does not typecheck), what a function puts
+into its parameters counted among the elements it returns (`Linked` and `Workspaces` report), and what it writes lost
+in a lambda, at a local call or where another module's function hands the callback an argument (`Filled` compiles
+`filled-b` or `filled-c` plain and throws), no literal nominated inside a function of the file or no fragment followed
+into its items (`Hinted` reports), every literal's body taken for what it contains (`Contents` reports its host and
+component literals), no literal's body taken for it (`Contents`' fragment child, `Hinted` and others throw), and every literal of the file nominated (`nominated.t` shows the
+function rendered as is clonable; under `-typed` the typed pass makes it plain, so no compiled output can tell).
 
 ## Refs
 

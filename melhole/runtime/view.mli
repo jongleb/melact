@@ -20,9 +20,9 @@ type hole =
 
 val text : string -> child
 val empty : child
-val list : child list -> child
+val list : child list -> child [@@melact.flows [ (0, result); (list, result) ]]
 val keyed : (string * child) list -> child
-val with_key : string -> child -> child
+val with_key : string -> child -> child [@@melact.passes [ 1 ]] [@@melact.flows [ (1, result) ]]
 
 (** The key and the child [with_key] made a child of, if it did. *)
 val entry : child -> (string * child) option

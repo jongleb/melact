@@ -2,6 +2,241 @@
 
 ## Unreleased
 
+- `[@melact.engine island]` on a component external was a compile error, "is not a component: a hook runs in the
+  component that calls it": the binder built its answer for a hook external as the `~none` of an `Option.fold`, which
+  OCaml evaluates before it looks, and the island one raises. The two cases are now a `match`. `[@melact.engine compat]`
+  built a value it then dropped, so no test saw it. `test/compat/bundle` binds recharts' `YAxis` with
+  `[@melact.engine island]`. Mutant, caught: the hook answer evaluated first (the bundle's build fails).
+- The may-analysis of clones did not end on a recursive abbreviation that the compiler expands into a new copy each
+  time: it told a type it had entered by the node it expanded to, and in an environment with GADT equations
+  `Ctype.expand_head` drops its cache of expansions, so a type that holds itself in a tuple was entered anew forever.
+  The build hung on a component whose labels hold a recursive polymorphic variant of CSS lengths, written in a branch
+  of a GADT match. An expanded abbreviation is now also told by its path and the nodes of its arguments,
+  and seen again as a cycle. `test/team` gains `Dimensioned`, which gives `Sized` a recursive variant of `Calc` in
+  such a branch. Mutant, caught: the abbreviation's key left out of the cycle test (the build of `test/team` does not
+  end).
+- The exact trace of clones did not read an `option`: the `None` the compiler gives an optional label left out, and
+  the `Some` it wraps around one given as `~label`, were elements it could not see. A left-out label a component clones
+  was then reported at `Location.none`, and the wrapper went around every expression of the file without a location
+  (an expression another rewriter generates, `()`, the payload of an `[@alert]`), which failed to compile. A
+  constructor of `Predef.path_option` now holds the elements of its argument, none for `None`. `test/team` gains `Omitted`, a
+  component of another file that clones `?extra`, used with it left out and given. Mutant, caught: the rule off (the
+  same three errors in `Main`). An option the exact trace cannot see, given to an optional label as `?label`, was
+  wrapped in `React.unclonable`, whose argument is an element ("has type React.element option but an expression was
+  expected of type React.element"): what is given to a cloned label is now opened when it is an option, the element
+  of a `Some`, the one the compiler makes for `~label` included, checked as an element, nothing of a `None`, and only
+  an option the scan cannot open is recorded as one and mapped through `React.unclonable`, whose alert reports it the
+  same. `Unclonable` gains `<Omitted extra=?maybe>` and `<Omitted extra={Render.wrapped(<em />)}>` (five reports).
+  Mutants, each caught: the option wrapped as an element, the compiler's `Some` taken as an opaque option (the two
+  type errors, the second also in a downstream application).
+- A custom hook a component defines in its body (`let useKind: type a. … = …`) had the hook alert turned back on at
+  its own top level, as a callback: a binding named as a hook is now marked like the body of a component, its
+  branches, loops and callbacks only. And a polymorphic function of the body used once, under `type a.`, `fun (type a)`
+  or a binding annotated `'a.`, went into a cell, whose type had to be the rigid one out of its scope ("The type
+  constructor a would escape its scope"): such a use now gets its own instance, as two uses did. `test/team` gains
+  `LocalHook`. Mutants, each caught: the hook-named binding marked as before (alert `hook`), the rigid use not counted
+  (the escape).
+- A component a file exports by naming another's `make` and `makeProps` (`let makeProps = Default.makeProps`) lost the
+  labels that `makeProps` clones: the name now carries `[@melact.cloned]` with them, as it carries a `[@melact.flows]`,
+  and the may-analysis no longer puts unknown elements into a function of a structure bound to another, whose callers
+  its fact or its type checks; it reported the name itself, and the wrapper's application made `makeProps` weakly
+  polymorphic. `test/team` gains `Reexported`, mounted with JSX and given a helper's element in `Unclonable` (four
+  reports). Mutants, each caught: the fact left off the name (three reports), unknown elements put into it as before
+  (`Reexported` joins the files with `React.unclonableArgument`).
+- A fact could not say that a function reads its argument out, so a `list` came back across a `.cmi`: a function of
+  another file that reads its `children` with a child-flattening helper, which calls `React.Children.toArray`, had the
+  fact `(0, result)`, and a caller that gives it a list `React.array` makes and clones what comes out was reported by
+  `React.unclonableArgument`. A new fact source,
+  `read N`, written `(read 0, result)`, says the result's elements are what was read out of argument N: every origin
+  of it but `list`. `React.Children.toArray` carries `[@melact.flows [(read 0, result)]]` in all three interfaces,
+  in place of `[@melact.passes [0]]`; the exact trace names `toArray` itself and follows elements through it as
+  before. A function of the file whose result elements come from a read (it calls `toArray`, or a function whose fact
+  reads) records `(read K, result)` for its own argument K, and `(K, result)` only where some path hands the argument
+  on without reading; a caller that sees `(read N, result)` drops `list` from argument N and passes the rest on, and
+  one that sees only `(N, result)` still passes the list on. `[@melact.passes]`, which the exact trace derives for a
+  function returning `toArray x` and which follows elements, not the list around them, no longer replaces a
+  `(read N, result)` with `(N, result)`, in the file or in the `.cmi`. What callers prove clonable of argument K holds
+  of what is read out of it. This replaces the rule of the entry below, which took every function of type
+  `element -> element array` with `(0, result)` for a read, a function returning `[| x |]` included; that test by type
+  is gone. Such a function that also flattens fragments now records `[(items 0, result); (read 0, result)]`, and its
+  caller is not reported. `test/team` `Opened` gains `Reading.items`, a function of another file that returns
+  `toArray` of its labelled argument (`.cmi`: `(read 0, result)`), given `React.array` of a literal and cloned; `Unopened` gains a
+  function of the file that returns its argument in an array, whose clone stays `cloneElementUntraced`. Mutant,
+  caught: `read N` exported as `N` (`Opened` reports `Flattened.flatten` and `Reading.items`, and joins the files the
+  `Untraced` test finds reported).
+
+- The may-analysis copied a `list` origin through `React.Children.toArray`: its `[@melact.passes [0]]` makes every
+  origin of the argument an element of the result, so a list `React.array` makes, read out by `toArray` and cloned
+  element by element, was reported by `React.unclonableArgument`, though at run time `toArray` reads through the list
+  and the clone gets its items. A list is a wrapper `React.Children` reads through, never an element a clone receives:
+  a function whose type takes one `React.element` and returns an array of them, and whose fact or summary says the
+  array's elements are argument 0's (`toArray`, and a function of that type summarized through it, such as a
+  child-flattening helper), now carries every origin of its argument to its result but `list`. A function that
+  returns an element (`of_child`, `to_child`, `React.Children.only`, `React.keyed`, `React.Fragment`) still passes the list on,
+  and a list cloned with nothing reading it out stays unclonable. The rule follows the type and the fact, so a
+  function of that type and fact that returns its argument in an array is taken to read it out too. `test/team`
+  `Opened` (literals in `React.array`, read out by `toArray` and by `Flattened.flatten`, given to a function that
+  clones each) and `Unopened` (the list cloned directly and through `Children.only`, both `cloneElementUntraced`).
+  Mutants, each caught: `list` copied through `toArray` (`Opened` reported, and `Untraced`'s count of reports
+  changes), `list` dropped on every `(0, result)` (`Unopened`'s clone through `Children.only` becomes plain). A
+  caller is still reported by `React.unclonableArgument` when a function of another file reads the list out with such
+  a helper but returns something of another type, such as a list of records holding the elements: its summary
+  `(0, result)` does not say its argument was read out, so at the call the list reaches the result and the clone a
+  function given that result makes.
+
+- The may-analysis took the body of every JSX literal for the elements it contains, so `(items N)` of a host or
+  component literal held the elements stored in its props and its children: a component literal's element props, a
+  `div`'s child, a text element inside another component were taken for what a child-flattening helper yields and the
+  clone reaches, and a caller giving such literals to a function that flattens and clones was reported when those
+  values were unknown. `(items N)` is now what reading `props.children` yields for a fragment, as `React.Children` and
+  a flatten read it: only a fragment literal (its `make` returns what `React.Fragment.make` makes, through
+  `React.keyed`, `let`, a sequence or a lambda) contains its children; any other literal contains nothing, since
+  `cloneElement` clones the element it is given and the elements in its props stay the same values. An element the
+  analysis cannot see still contains unknown elements, and `<>…</>` compiled to `View.list` stays a list. `test/team`
+  `Contents` (a host and a component literal holding what `Contained.opaque` returns, and a `React.Fragment` of a
+  label, given to `Contained.titled`, which flattens and clones). Mutants, each caught: every literal's body taken as
+  contained (`Contents` reports its host and component literals), no literal's (`Contents`' fragment child, `Hinted`,
+  `Listing`, `Linked` and `Workspaces` throw). A caller that gives such a function a list `React.array` makes is still
+  reported by `React.unclonableArgument`, now from a `list` origin alone, not `unknown`: the list (`(list, result)`,
+  from `React.array`) reaches the clone through `React.Children.toArray`'s `[@melact.passes [0]]` and the
+  `(0, result)` of the helpers that call it, though `toArray` reads through the list. Not fixed here: a host literal
+  reported by `React.unclonableArgument` whose children melhole compiles to a template frame fails to build, since the report also wraps the frame type's `[@ocaml.warning "-34-69"]` payload at
+  the same location (warning 47); `Contents` hit it before this change.
+
+- A function of the file that returns JSX, called where a component of another file clones what it is given, had its
+  literals compiled plain in a file that neither clones nor names a value whose fact clones: the untyped trace saw a
+  call at the label, not the JSX inside the function, so the typed pass could only call them `unknown` and the caller
+  was reported.
+  Before the rewrite, the untyped pass now traces the whole file with the functions it binds earlier as sources (a
+  module's by its path, a later binding shadowing an earlier one), follows a call of one into the literals it returns,
+  and nominates those that reach a clone; it also follows a fragment into its items, which `React.Children` and code
+  that flattens it read through it. The typed pass decides as before. A function whose result reaches no clone stays
+  unnominated, and the file is not switched to nominating every literal. A function of another file is not followed:
+  its `.cmi` fact says what it returns. `test/team` `Hinted` (a call given to `Flattened` directly and one inside a
+  fragment, and a function rendered as is) and `test/ppx/nominated.t` (without `-typed`, where what is nominated stays
+  clonable and shows). Mutants, each caught: nothing nominated inside functions of the file (`Hinted` throws and is
+  reported), every literal of the file nominated (`nominated.t` shows the unreached function clonable; under `-typed`
+  the typed pass makes it plain, so no compiled output can show it), fragment items not followed (`Hinted` is
+  reported). A report from what a literal's props hold stays, as diagnosed below.
+
+- The may-analysis took what a function puts into its parameters for elements that come out of it: a callback of a
+  keyed-fragment list helper that gives a field of its record parameter to a component, which may put anything into
+  what it is given, made what the callback returns `unknown`, and `(3, result)` carried it to the list. The elements that come out of a
+  function are now the elements it returns. What it writes into what it is given has nodes of its own, which reach the
+  arguments of a local call and the argument another module's function hands the callback where its fact or type
+  moves elements from the callback into that argument, and never the result. `test/team` `Linked` (the callback gives
+  the field to a component label), `Workspaces` (the same, through a function of the same file) and `Filled` (an
+  array a local function and a `Belt.Option.forEach` callback fill by `push`). Mutants, each caught: writes counted
+  among the elements returned (`Linked` and `Workspaces` report), writes lost in a lambda, at a local call or at a call
+  of another module's function (`Filled` throws). Still reported: a caller where the only `unknown` that reaches the
+  label is what a function of the same file returns, built from its own JSX, which the untyped pass does not nominate
+  since the file neither clones nor calls a function whose fact clones (nominated now, see the entry above); and one
+  where the `unknown` comes through a flattening function's `(items 0, result)` from what the caller's item literals
+  hold in their props and children.
+
+- From a downstream application: a keyed-fragment list helper fills an array with keyed fragments around the
+  elements its callback makes, and its module nominates them (it clones elsewhere) without cloning them, so to another
+  file they were `unknown` and its callers that clone the result, through a child-flattening helper, were reported.
+  A fragment a file does not compile clonable (a literal whose `make` returns what `React.Fragment.make` makes, keyed
+  by `React.keyed` or not) now stands in the file's facts for its children: such a helper records
+  `[(null, result); (list, result); (0, 2); (0, 3); (1, result); (3, result)]`. Any other literal stays `unknown`. A
+  binding whose body is a value, `let same = React.array`, carries that value's fact into its `.cmi`, and a function of
+  the file calling it is summarized through it (a list helper that calls it records `(0, result)`). A label joins
+  `[@melact.cloned]` only when its type is an element, an array, a list or an option of them, or a type variable, as
+  the exact trace decides: a component's label of an abstract editor type, which the coarse model of a function let
+  through a list helper's callback, made a caller's `React.unclonable` fail to typecheck. At run time a clone
+  of a fragment is a fragment, as React's: `React.Fragment.make` no longer keeps its children's clone, and its own
+  clone builds a fragment again, with the clone's `children` if given and every other prop on the fragment, none
+  reaching the children. `test/team` `Unflattened`, `Listing`, `Same` and `Toggled`. Mutants, each caught: a
+  fragment keeping its children's clone, a fragment exported as `unknown`, a value bound to a value without its fact or
+  read by its type in its file, a label of any type cloned. Callers whose labels get an `unknown` origin are still
+  reported (see the entry above), and so is a `React.unclonableArgument` from `unknown` and from `null` or `list`
+  origins (such as the list a helper bound to `React.array` makes), which reach a clone through a flattening
+  function's `(0, result)` and `(items 0, result)`.
+
+- From a downstream application: a menu component unwraps fragments by `type` through a child-flattening helper and
+  clones what is inside, but Melact's elements had no `type` or `props`, so a keyed fragment its file compiled clonable
+  was cloned as itself and the props never reached the inner element. A fragment now answers React's fields:
+  `React.Fragment.make` shows its children as a new element whose `type` is `Symbol.for("react.fragment")` (React's
+  `Fragment`) and whose `props.children` are the children; keyed JSX on a component goes through
+  the new `React.keyed`, which keeps a keyed fragment a fragment. No other element gets a field, and `cloneElement` is
+  unchanged. The may-analysis reads an `external` getter of a `React.element` as a projection, from its type and the
+  path `[@mel.get]` reads (kept as `[@melact.get [...]]` before melange-ppx encodes it): `type`, `key`, `ref` and
+  `props` hold no element, `props.children` holds the elements the argument contains, a new fact source written
+  `(items 0, result)` that reaches the `.cmi`. A literal its file compiles clonable stands in a fact for what it builds.
+  Such a helper no longer needs `[@melact.passes [0]]`, which became false. `test/team` `Keyring` and
+  `Unwrapped`; `Flattened` without its fact. Mutants, each caught: a fragment without `type`, a `props.children` getter
+  read by its type.
+
+- From a downstream application: a component makes its refs with `List.map` over a list of constant length, and the
+  application builds with alerts as errors, so the `hook` alert stopped the build, and `-alert -hook` could not help,
+  since the file turns the alert off and back on itself. `melact-ppx` now honours react-rules-of-hooks-ppx's
+  `[@disable_order_of_hooks]`, which such code already carries: on an expression it leaves the alert off for what the
+  expression holds, on a `let` for the bound value, on the `[@react.component]` binding for the whole body; the
+  attribute stays for the other rewriter. A project that calls hooks there knowingly passes `-hook-order unchecked` to
+  the rewriter instead. At run time a hook in a loop of constant length gets its own slot on every iteration; a count
+  that changes at the end of the component used to pass unnoticed (new slots made, old ones left) and now fails the
+  render, as in React ("called more hooks" or "fewer hooks than in its previous render"); a hook after such a loop
+  already failed. `test/team` `Repeated`, built with `-alert ++hook`; `test/react/hooks_test.ml` for the counts;
+  `test/ppx/jsx.t` for the attribute's places and the flag. Mutants, each caught: the count not checked, the attribute
+  ignored on an expression, on a `let` or on the component, the flag ignored, the alert not turned off under the
+  attribute. `docs/compiler.md` also writes down where `makeProps` is stricter than reason-react's `external`: an
+  anonymous row in a prop's annotation stays tied to the component body (a caller that passes a tag the closed row
+  `base` lacks compiles under reason-react only).
+
+- From a downstream application: with a menu component's `children` cloned, every caller that gave it anything but JSX
+  was reported, a fragment of literals or an element from an option-rendering helper included. An element given to a
+  cloned label that the exact trace cannot see is no longer reported where the may-analysis finds it may come only
+  from labels, parameters, literals, clones, `null` and lists of them (a new fact source, `list`, on `React.array`,
+  `React.list` and `View.list`; a fact on `React.null` replaces its name). Facts on `of_child`, `to_child`,
+  `View.with_key` and `React.Fragment` let a fragment that only keys an element pass it on. A function's parameter
+  left to its callers could reach a caller that never sees the fact, through a module packed under a package type that
+  lacks it (documentation pages packed as modules): such a packing is now reported,
+  `React.unclonableModule (); (module M)` (alert `unclonable`). Two holes closed on the way: an array given to any
+  function in a cloned label was checked element by element, so `wrap [| <em /> |]` passed (now only where the
+  function's fact makes its result a list of them, as `React.array`); and a list whose children all had keys gave
+  `React.Children` new wrappers with no clone, so `React.array` of keyed literals threw in the browser (`View.list`
+  now keeps the children). `React.cloneElement` of an element that only keys another, as a keyed `React.Fragment`
+  does, clones what it keys and keeps the key. Callers of such a menu are still reported where they give it the result
+  of a keyed-fragment list helper, whose keyed fragments are literals of another file. `test/team` `Flattened`,
+  `Optional.keyed`, `Unclonable`, `Untraced.Listed`, `Paged` and `Packed`; the stubs of `test/typed/laws` now give
+  `React.null` its fact, as `React` does. Mutants, each caught: the acceptance dropped, a list unclonable in a label
+  or clonable in a clone, each new fact dropped, a memoized element located by its cell, any call's array split, the
+  package type's facts ignored or the packing not reported, no key cloned through.
+
+- From a downstream application: a menu component folds its children, flattened by a child-flattening helper of
+  another library, into a list of variants with `Array.reduce`, returns them in a tuple and clones each in another
+  top-level function given to an index-keyed list helper; the exact trace saw none of it, so the clone was
+  `cloneElementUntraced`, `children` was not in the fact and callers compiled plain literals. A second analysis over
+  the typed tree now finds where elements may come from, by types and facts, for the clones the exact trace leaves
+  untraced: through bindings, matches, tuples, variants, records, closures, arrays filled by `push`, functions of the
+  file (summaries to a fixpoint), functions of other modules (`[@melact.flows [...]]` in their `.cmi`) and any other
+  function by parametricity of its type. The labels, parameters and literals that may reach a clone are recorded and
+  kept clonable; the clone is plain when nothing that may reach it is unknown or `null`, and untraced otherwise; a
+  caller that gives a cloning function an element that may be unknown is reported by `React.unclonableArgument` (alert
+  `unclonable`). `[@@melact.passes]` written on a binding or an `external` of an implementation is now kept, and
+  honoured by both analyses; facts on `React.Children.*`, `React.array` and `Melact_runtime.Memo` describe them.
+  `Framed.Partial`, from two labels, is now plain. That menu component compiles untouched, with
+  `[@@melact.passes [0]]` on the child-flattening helper, whose fragment getter is unknown otherwise; its callers that
+  give `children` from a call are reported. `test/team` `Shape`, `Across`, `Decorated`, `Pushed`, `Passed`, `Untraced`
+  and `Hidden` against reason-react and on the compiled output; a law in `test/typed/laws` over random flows through
+  variants, tuples, lists, `ref` cells and helpers, and one for a caller of the file. Mutants, each caught:
+  constructions not followed, another module's fact not read, every type taken as parametric, a mutable value's nodes
+  not joined, unknown taken for clonable, `[@melact.passes]` ignored, the caller's report dropped, the interface not
+  consulted, no literal nominated beyond the trace, callers not scanned again, memo cells not seen through, a
+  function's summary forgotten.
+
+- From a downstream application: `M.useState(…)`, where `M` is a file of the application that includes React, was
+  compiled without its key ("This expression should not be a function, the expected type is … Hook.key") unless the
+  `dune` file of every library that calls it named it in `-hook-modules`. Where the compiler gives the load path (a
+  staged rewriter), a hook reached through a module of another file is now keyed when its type in that file's `.cmi`
+  takes a `Hook.key` first, as React's own do, and left as it is when it does not (a binding to npm's hook that keeps
+  one key of its own). A module the file binds itself is not looked up, so its name cannot be taken for the file of
+  that name. `-hook-modules` still makes a module's own bindings to npm's hooks take their callers' keys, and names
+  the module for `pps` builds. `test/team`, now built without the flag: `Shadowed` calls `Shadow.useState` and
+  `Shadow`'s own binding to `useEffect6`, and `Shadowing` binds a module named `Shadow` whose `useState` takes no key,
+  below a component that calls the file's. Mutant caught: a module of the file looked up as the file of its name.
+
 - From the team: `renderDefaultNull(opt, x => <Child />)` given to a cloned label was reported `unclonable`, as the
   helper returns what its callback returns, not an argument. A fact now also records `called 1`: a call is followed
   into the body of the function written at that position (one given by name is not, and stays reported). An element

@@ -61,8 +61,41 @@ let array elements = list (Array.to_list elements)
 module Fragment = struct
   external makeProps : children:element -> ?key:string -> unit -> < children : element > Js.t = "" [@@mel.obj]
 
-  let make props = props##children
+  (* The children shown as they are, in a new element that answers React's element fields as a fragment does: its
+     [type] is the symbol every React engine registers as [Fragment], its [props.children] the children. No other
+     element has a [type]. As React's, a clone of it is a fragment again: the props it is given stay on the fragment,
+     [children] among them replacing its children, and none reaches the children; the children's own clone is not
+     kept on it. *)
+  let make props =
+    ([%mel.raw
+       {|function (children) {
+          var fragment = function (shown, given) {
+            var made = Object.assign({}, shown, { type: Symbol.for("react.fragment"), props: Object.assign({}, given, { children: shown }) });
+            made.melactClone = {
+              make: function (more) { return fragment(more.children !== undefined ? more.children : children, more); },
+              given: given
+            };
+            return made;
+          };
+          return fragment(children, {});
+        }|}]
+      : element -> element)
+      props##children
 end
+
+(* A key does not change what an element answers: a keyed fragment is still a fragment. *)
+let keyed key element =
+  ([%mel.raw
+     {|function (made, element) {
+        if (element.type === Symbol.for("react.fragment")) {
+          made.type = element.type;
+          made.props = element.props;
+        }
+        return made;
+      }|}]
+    : element -> element -> element)
+    (of_child (View.with_key key (to_child element)))
+    element
 
 module StrictMode = struct
   external makeProps : children:element -> ?key:string -> unit -> < children : element > Js.t = "" [@@mel.obj]
@@ -111,11 +144,8 @@ let createElementVariadic make props children = Melact_runtime.Variadic.with_chi
 let jsx make props = make props
 let jsxs make props = make props
 
-let jsxKeyed make props ?key () =
-  Option.fold ~none:(make props) ~some:(fun key -> of_child (View.with_key key (to_child (make props)))) key
-
-let jsxsKeyed make props ?key () =
-  Option.fold ~none:(make props) ~some:(fun key -> of_child (View.with_key key (to_child (make props)))) key
+let jsxKeyed make props ?key () = Option.fold ~none:(make props) ~some:(fun key -> keyed key (make props)) key
+let jsxsKeyed make props ?key () = Option.fold ~none:(make props) ~some:(fun key -> keyed key (make props)) key
 
 type overrides
 
@@ -139,16 +169,31 @@ let clone_with : described -> (overrides -> element) -> overrides -> element =
 
 let clonable make = clone_with described make [%mel.raw "{}"]
 
-let cloneElement element props =
+(* A key put on an element that is not clonable itself, as a keyed [React.Fragment] puts it, is cloned through: what it
+   keys is cloned and keyed the same, as React keeps an element's key. *)
+let rec cloneElement element props =
   ([%mel.raw
-     {|function (clone_with, described, element, props) {
+     {|function (clone_with, described, keyed, element, props) {
         var clone = element !== null && typeof element === "object" ? element.melactClone : undefined;
-        if (clone === undefined)
+        if (clone !== undefined) return clone_with(described, clone.make, Object.assign({}, clone.given, props));
+        var through = element !== null && typeof element === "object" ? keyed(element, props) : undefined;
+        if (through === undefined)
           throw new Error("melact: React.cloneElement got an element that was not written as JSX where melact-ppx could see it reach this clone; write it inline in the prop the component clones");
-        return clone_with(described, clone.make, Object.assign({}, clone.given, props));
+        return through;
       }|}]
-    : (described -> (overrides -> element) -> overrides -> element) -> described -> element -> 'props -> element)
-    clone_with described element props
+    : (described -> (overrides -> element) -> overrides -> element) ->
+      described ->
+      (element -> 'props -> element Js.Undefined.t[@u]) ->
+      element ->
+      'props ->
+      element)
+    clone_with described
+    (fun [@u] element props ->
+      Js.Undefined.fromOption
+        (Option.map
+           (fun (key, inner) -> of_child (View.with_key key (to_child (cloneElement (of_child inner) props))))
+           (View.entry (to_child element))))
+    element props
 
 let recording names make =
   ([%mel.raw
@@ -187,6 +232,8 @@ let overriding_optional overrides name = Option.map Js.Undefined.toOption (Js.Di
 let overridden : 'props -> overrides -> 'props = [%mel.raw {|function (props, overrides) { return Object.assign({}, props, overrides); }|}]
 let cloneElementUntraced element props = cloneElement element props
 let unclonable element = element
+let unclonableArgument value = value
+let unclonableModule () = ()
 
 let setDisplayName _ _ = ()
 let displayName _ = None

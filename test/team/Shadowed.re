@@ -1,4 +1,5 @@
-// A module named by -hook-modules that includes React and binds npm's useEffect6 itself (Shadow), called from here.
+// A module of another file that includes React and binds npm's useEffect6 itself (Shadow), called from here: under
+// -typed its hooks are found by their types in its .cmi, without -hook-modules.
 [@react.component]
 let make = (~a: int) => {
   let (seen, setSeen) = React.useState(() => 0);

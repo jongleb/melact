@@ -746,13 +746,11 @@ Calls with children, keys and fragments:
   let one =
     Card.make (Card.makeProps ~title:"a" ~children:(React.string "x") ())
   let many =
-    React.of_child
-      (Melhole.View.with_key ("k" : string)
-         (React.to_child
-            (Card.make
-               (Card.makeProps ~title:"a"
-                  ~children:(React.array
-                               [|(React.string "x");(React.string "y")|]) ()))))
+    React.keyed ("k" : string)
+      (Card.make
+         (Card.makeProps ~title:"a"
+            ~children:(React.array [|(React.string "x");(React.string "y")|])
+            ()))
   let none = Card.make (Card.makeProps ~title:"a" ())
   type 'melhole_0 __melhole_frame_1 =
     {
@@ -865,6 +863,44 @@ Hooks get one key per call site, also inside custom hooks:
         [@warning "-16"])
       external make : <  >  React.props -> React.element = "%identity"
     end
+
+The hook alert, off in the file, is back on in the callbacks and branches of a component body. An
+expression or a let carrying react-rules-of-hooks-ppx's [@disable_order_of_hooks] turns it off again
+for what it holds, and keeps the attribute; on the component, nothing turns it back on. The order
+below is the refs in a callback, the opted-out call in one, the opted-out conditional, the opted-out
+let, then the opted-out component:
+
+  $ cat > order.ml <<'EOF'
+  > let make ~flag =
+  >   let refs = List.map (fun _ -> React.useRef 0) [ 1; 2 ] in
+  >   let opted = List.map (fun _ -> (React.useRef 0 [@disable_order_of_hooks])) [ 1; 2 ] in
+  >   let around = (if flag then React.useRef 1 else React.useRef 2) [@disable_order_of_hooks] in
+  >   let bound = List.map (fun _ -> React.useRef 0) [ 1; 2 ] [@@disable_order_of_hooks] in
+  >   ignore (refs, opted, around, bound);
+  >   React.null
+  > [@@react.component]
+  > let whole ~flag = (if flag then React.useRef 1 else React.useRef 2).current [@@react.component] [@@disable_order_of_hooks]
+  > EOF
+  $ ./pp.exe -impl order.ml | grep -o '\[@alert "[+-]hook"\]\|disable_order_of_hooks'
+  [@alert "+hook"]
+  [@alert "-hook"]
+  disable_order_of_hooks
+  [@alert "+hook"]
+  [@alert "-hook"]
+  disable_order_of_hooks
+  [@alert "-hook"]
+  disable_order_of_hooks
+  disable_order_of_hooks
+
+With -hook-order unchecked the alert stays off in the whole file, for a project that calls hooks
+there knowingly; -alert -hook given to the compiler cannot do it, since the file turns the alert
+back on itself:
+
+  $ ./pp.exe -hook-order unchecked -impl order.ml | grep -o '\[@alert "[+-]hook"\]\|disable_order_of_hooks'
+  disable_order_of_hooks
+  disable_order_of_hooks
+  disable_order_of_hooks
+  disable_order_of_hooks
 
 reason-react's uncurried hooks get keys as the others do, and a hook fact also under a local open, which is
 pushed down to where React's names are read; it stays where it is when a binding under it names one of them:

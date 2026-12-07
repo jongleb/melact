@@ -68,6 +68,18 @@ let explained ~loc ~name text =
   | Quiet -> ()
   | Explaining -> Format.eprintf "%a@\nmelact: %s %s@." Location.print loc name text
 
+(** Whether melact-ppx turns the [hook] alert back on in the branches, loops and callbacks of
+    component bodies, or leaves it off in the whole file, for a project that calls hooks there
+    knowingly. The file turns the alert off, so [-alert -hook] given to the compiler cannot. *)
+type hook_order = Checked | Unchecked
+
+let hook_order = ref Checked
+
+(** The attribute of react-rules-of-hooks-ppx that opts one site out of the order check: melact-ppx
+    leaves the alert off in the expression or [let] that carries it, and keeps the attribute. *)
+let opts_out_of_hook_order attributes =
+  List.exists (fun attribute -> String.equal attribute.attr_name.txt "disable_order_of_hooks") attributes
+
 let with_hook_fact ~loc (fact : Graph.fact) pattern =
   {
     pattern with
@@ -98,13 +110,21 @@ let with_hook_fact ~loc (fact : Graph.fact) pattern =
 
 let environment = lazy (match Ocaml_common.Compmisc.initial_env () with environment -> Some environment | exception _ -> None)
 
-let imported_hook path =
+(** A value of another file as its [.cmi] describes it, with the environment that names its types: known when the
+    compiler gives the load path, as it does to a staged rewriter. *)
+let imported path =
   match
     Option.bind (Ocaml_common.Longident.unflatten (Longident.flatten_exn path)) (fun lid ->
-        Option.map (fun environment -> Ocaml_common.Env.lookup_value ~use:false ~loc:Ocaml_common.Location.none lid environment)
+        Option.map
+          (fun environment ->
+            (environment, snd (Ocaml_common.Env.lookup_value ~use:false ~loc:Ocaml_common.Location.none lid environment)))
           (Lazy.force environment))
   with
   | exception _ -> None
+  | found -> found
+
+let imported_hook path =
+  match imported path with
   | None -> None
   | Some (_, description) ->
       List.find_map
@@ -215,7 +235,7 @@ let labelled_props ~loc labels =
   in
   [%type: [%t ptyp_object ~loc fields Closed] React.props]
 
-let component ~loc ~name ~hooks ~summary expression =
+let component ~loc ~name ~hooks ~summary ~order expression =
   let expression =
     let annotated =
       object
@@ -830,38 +850,58 @@ let component ~loc ~name ~hooks ~summary expression =
             match !sites with 0 -> body | count -> remembered walked count))
   in
   let checked =
-    let watched expression =
+    let alerted change expression =
       {
         expression with
         pexp_attributes =
           attribute ~loc:expression.pexp_loc ~name:{ txt = "alert"; loc = expression.pexp_loc }
-            ~payload:(PStr [ pstr_eval ~loc (estring ~loc "+hook") [] ])
+            ~payload:(PStr [ pstr_eval ~loc (estring ~loc change) [] ])
           :: expression.pexp_attributes;
       }
     in
     let marker =
-      object
+      object (self)
         inherit Ast_traverse.map as super
 
+        method! value_binding binding =
+          match (opts_out_of_hook_order binding.pvb_attributes, binding.pvb_pat.ppat_desc) with
+          | true, _ -> { binding with pvb_expr = alerted "-hook" binding.pvb_expr }
+          | false, (Ppat_var { txt; _ } | Ppat_constraint ({ ppat_desc = Ppat_var { txt; _ }; _ }, _)) -> (
+              (* A custom hook of the body calls hooks at its own top level, in its branches, loops and callbacks not. *)
+              let rec hooked expression =
+                match (opts_out_of_hook_order expression.pexp_attributes, expression.pexp_desc) with
+                | true, _ -> alerted "-hook" expression
+                | false, Pexp_newtype (name, inner) -> { expression with pexp_desc = Pexp_newtype (name, hooked inner) }
+                | false, Pexp_constraint (inner, typ) -> { expression with pexp_desc = Pexp_constraint (hooked inner, typ) }
+                | false, Pexp_function (params, constraint_, Pfunction_body body) ->
+                    { expression with pexp_desc = Pexp_function (List.map self#function_param params, constraint_, Pfunction_body (hooked body)) }
+                | false, _ -> self#expression expression
+              in
+              match Melhole_compiler.Hook_name.of_name txt with
+              | Hook _ -> { binding with pvb_expr = hooked binding.pvb_expr }
+              | Plain -> super#value_binding binding)
+          | false, _ -> super#value_binding binding
+
         method! expression expression =
-          let expression = super#expression expression in
-          match expression.pexp_desc with
-          | Pexp_ifthenelse (test, yes, no) ->
-              { expression with pexp_desc = Pexp_ifthenelse (test, watched yes, Option.map watched no) }
-          | Pexp_match (target, cases) ->
+          match (opts_out_of_hook_order expression.pexp_attributes, super#expression expression) with
+          | true, _ -> alerted "-hook" expression
+          | false, ({ pexp_desc = Pexp_ifthenelse (test, yes, no); _ } as marked) ->
+              { marked with pexp_desc = Pexp_ifthenelse (test, alerted "+hook" yes, Option.map (alerted "+hook") no) }
+          | false, ({ pexp_desc = Pexp_match (target, cases); _ } as marked) ->
               {
-                expression with
+                marked with
                 pexp_desc =
-                  Pexp_match (target, List.map (fun case -> { case with pc_rhs = watched case.pc_rhs }) cases);
+                  Pexp_match (target, List.map (fun case -> { case with pc_rhs = alerted "+hook" case.pc_rhs }) cases);
               }
-          | Pexp_function _ -> watched expression
-          | Pexp_while (test, body) -> { expression with pexp_desc = Pexp_while (test, watched body) }
-          | Pexp_for (pattern, low, high, direction, body) ->
-              { expression with pexp_desc = Pexp_for (pattern, low, high, direction, watched body) }
-          | _ -> expression
+          | false, ({ pexp_desc = Pexp_function _; _ } as marked) -> alerted "+hook" marked
+          | false, ({ pexp_desc = Pexp_while (test, body); _ } as marked) ->
+              { marked with pexp_desc = Pexp_while (test, alerted "+hook" body) }
+          | false, ({ pexp_desc = Pexp_for (pattern, low, high, direction, body); _ } as marked) ->
+              { marked with pexp_desc = Pexp_for (pattern, low, high, direction, alerted "+hook" body) }
+          | false, marked -> marked
       end
     in
-    marker#expression body
+    match order with Checked -> marker#expression body | Unchecked -> body
   in
   let keyed =
     match List.rev complete with
@@ -1236,6 +1276,10 @@ let mapper =
     (** Whether the expression being mapped is the function of an application. *)
     val mutable position : [ `Called | `Value ] = `Value
     val mutable modules : string list = []
+
+    (** The modules this file has bound so far, whose names no longer mean the files of those names. *)
+    val mutable bound : string list = []
+
     val mutable hooks : string list = []
     val mutable custom : (string * Melhole_typed.Question.t Graph.counted Graph.summary) list = []
 
@@ -1330,6 +1374,7 @@ let mapper =
     method! module_binding binding =
       let saved = modules in
       modules <- Option.fold ~none:modules ~some:(fun name -> name :: modules) binding.pmb_name.txt;
+      bound <- Option.fold ~none:bound ~some:(fun name -> name :: bound) binding.pmb_name.txt;
       match super#module_binding binding with
       | mapped ->
           modules <- saved;
@@ -1361,6 +1406,7 @@ let mapper =
         when List.exists (fun attribute -> String.equal attribute.attr_name.txt "react.component") description.pval_attributes ->
           Location.raise_errorf ~loc:item.pstr_loc "melact: a [@react.component] external is bound before the JSX rewrite"
       | Pstr_value (flag, bindings) -> (
+          let bindings = List.map Cloned.declared bindings in
           literals <- Cloned.literals ~of_component:self#cloned_of bindings @ literals;
           let first_hook expression =
             (object
@@ -1478,7 +1524,6 @@ let mapper =
             | makes -> (
                 let loc = item.pstr_loc in
                 let cloned file structure =
-                  let found = Cloned.in_file file in
                   let rec attached structure =
                   List.map
                     (fun item ->
@@ -1493,19 +1538,14 @@ let mapper =
                                 ( flag,
                                   List.map
                                     (fun binding ->
-                                      match
-                                        ( binding.pvb_pat.ppat_desc,
-                                          List.find_map
-                                            (fun (at, (scan : Cloned.t)) -> match Location.compare at binding.pvb_loc with 0 -> Some scan.labels | _ -> None)
-                                            found )
-                                      with
-                                      | Ppat_var { txt; _ }, Some (_ :: _ as labels) when List.mem txt (List.map snd !Cloned.components) ->
+                                      match (binding.pvb_pat.ppat_desc, Cloned.labels file binding.pvb_loc) with
+                                      | Ppat_var { txt; _ }, (_ :: _ as labels) when List.mem txt (List.map snd !Cloned.components) ->
                                           {
                                             binding with
                                             pvb_pat =
                                               { binding.pvb_pat with ppat_attributes = Cloned.fact ~loc labels :: binding.pvb_pat.ppat_attributes };
                                           }
-                                      | _, (Some _ | None) -> binding)
+                                      | _, ([] | _ :: _) -> binding)
                                     bindings );
                           }
                       | _ -> item)
@@ -1629,6 +1669,10 @@ let mapper =
           in
           let labels, props, builder =
             component ~loc ~name:(String.concat "." ((file :: List.rev modules) @ [ name ])) ~hooks:self#custom ~summary:self#counted
+              ~order:
+                (match (!hook_order, opts_out_of_hook_order binding.pvb_attributes) with
+                | Checked, false -> Checked
+                | Unchecked, (true | false) | Checked, true -> Unchecked)
               (self#qualified binding.pvb_expr)
           in
           made <- (props_name name, labels) :: made;
@@ -1674,7 +1718,7 @@ let mapper =
                 ~among:[ (`Plain, self#expression expression) ]
                 ~decide:(fun file ->
                   Option.fold ~none:(Some `Plain) ~some:(fun _ -> None)
-                    (List.find_opt (fun at -> Location.compare at loc = 0) (Cloned.whole file).literals)))
+                    (List.find_opt (fun at -> Location.compare at loc = 0) (Cloned.kept file))))
             (self#clonable_literal expression)
       | (Some _ | None), (Some _ | None) ->
       match expression.pexp_desc with
@@ -1701,6 +1745,29 @@ let mapper =
       | Pexp_ident { txt = Ldot (Lident owner, name); _ }
         when List.exists (String.equal name) keyed_hooks
              && (List.mem owner hooks || List.mem owner !hook_modules) ->
+          self#keyed expression
+      | Pexp_ident { txt = Ldot (owner, name) as hook; _ }
+        when List.exists (String.equal name) keyed_hooks
+             && (match Longident.flatten_exn owner with
+                | file :: _ -> not (List.mem file bound)
+                | [] -> false
+                | exception Invalid_argument _ -> false)
+             (* A hook of another file, as of a module that includes React: its type there says whether it takes its
+                call site's key first, as React's own do. *)
+             && (match imported hook with
+                | Some (environment, description) -> (
+                    match Melhole_typed.Answer.view (Melhole_typed.Answer.make environment description.val_type) with
+                    | Melhole_typed.Answer.Function (Melhole_typed.Answer.Unlabelled, key, _) -> (
+                        match Melhole_typed.Answer.view key with
+                        | Melhole_typed.Answer.Named { path = "Melact_runtime__Hook.key" | "Melact_server__Hook.key"; _ } -> true
+                        | Melhole_typed.Answer.Named _ | Melhole_typed.Answer.Function _ | Melhole_typed.Answer.Js_object _
+                        | Melhole_typed.Answer.Object _ | Melhole_typed.Answer.Other ->
+                            false)
+                    | Melhole_typed.Answer.Function ((Melhole_typed.Answer.Labelled _ | Melhole_typed.Answer.Optional _), _, _)
+                    | Melhole_typed.Answer.Named _ | Melhole_typed.Answer.Js_object _ | Melhole_typed.Answer.Object _
+                    | Melhole_typed.Answer.Other ->
+                        false)
+                | None -> false) ->
           self#keyed expression
       | Pexp_open ({ popen_expr = { pmod_desc = Pmod_ident { txt = Lident "React"; _ }; _ }; _ }, _) ->
           let saved = react in
@@ -1737,7 +1804,7 @@ let mapper =
             { expression with pexp_desc = Pexp_apply (asked, List.map (fun (label, argument) -> (label, self#expression argument)) arguments) }
             ~decide:(fun file escaped ->
               match
-                ( List.exists (fun at -> Location.compare at loc = 0) (Cloned.whole file).traced,
+                ( List.exists (fun at -> Location.compare at loc = 0) (Cloned.plain file),
                   Option.bind (Melhole_typed.File.answer file question) (fun answer ->
                       Option.bind (Ocaml_common.Longident.unflatten (Longident.flatten_exn txt)) (fun name ->
                           match Ocaml_common.Env.find_value_by_name name answer.Melhole_typed.Answer.env with
@@ -1987,7 +2054,8 @@ let mapper =
              | Some (Some clonable) ->
                  found := `Some;
                  clonable
-             | Some None -> inner
+             (* A fragment's items are what [React.Children] reads through it. *)
+             | Some None -> (match Element.list_items inner with Some _ -> super#expression inner | None -> inner)
              | None -> super#expression inner
         end)
           #expression
@@ -2161,15 +2229,13 @@ let mapper =
         ~some:(fun key ->
           match !Element.output with
           | Element.Server -> [%expr ignore ([%e key] : string); [%e call]]
-          | Element.Client_only | Element.Hydratable ->
-              [%expr
-                React.of_child
-                  (Melhole.View.with_key ([%e key] : string) [%e unwrap ~loc call])])
+          | Element.Client_only | Element.Hydratable -> [%expr React.keyed ([%e key] : string) [%e call]])
         key
   end
 
 let structure items =
   Cloned.components := [];
+  Cloned.nominate ~props:props_name items;
   let items = Melhole_compiler.Interpolation.expanded items in
   let loc = Location.none in
   let calls_hook bearing expression =
@@ -2590,6 +2656,13 @@ let () =
     ~doc:" modules whose use… functions are React's hooks, like a module that includes React (comma separated)"
 
 let () =
+  Driver.add_arg "-hook-order"
+    (Arg.Symbol ([ "checked"; "unchecked" ], fun chosen -> hook_order := match chosen with "unchecked" -> Unchecked | _ -> Checked))
+    ~doc:
+      " whether the hook alert reports hooks called in a branch, a loop or a callback of a component: checked (default), \
+       or unchecked, for a project that calls them there knowingly"
+
+let () =
   Driver.add_arg "-foreign-engine"
     (Arg.Symbol ([ "compat"; "island" ], fun chosen -> engine := match chosen with "island" -> Island | _ -> Compat))
     ~doc:" what renders components of JavaScript React libraries: melact.compat (default) or islands of npm's React"
@@ -2740,10 +2813,13 @@ let bound items =
 
       method! structure_item item =
         match item.pstr_desc with
-        | Pstr_primitive description ->
-            Option.fold
-              ~none:
-                (match List.partition (fun attribute -> String.equal attribute.attr_name.txt "melact.engine") description.pval_attributes with
+        | Pstr_primitive description -> (
+            match without_component description.pval_attributes with
+            | Some attributes ->
+                let loc = item.pstr_loc in
+                pstr_include ~loc (include_infos ~loc (pmod_structure ~loc (bound_component ~loc description attributes)))
+            | None -> (
+                match List.partition (fun attribute -> String.equal attribute.attr_name.txt "melact.engine") description.pval_attributes with
                 | [], _ -> item
                 | marks, rest -> (
                     match engine_of { description with pval_attributes = marks } with
@@ -2751,11 +2827,7 @@ let bound items =
                         Location.raise_errorf ~loc:item.pstr_loc
                           "melact: %s is not a component: a hook runs in the component that calls it, on melact.compat, never on an island"
                           description.pval_name.txt
-                    | Compat -> { item with pstr_desc = Pstr_primitive { description with pval_attributes = rest } }))
-              ~some:(fun attributes ->
-                let loc = item.pstr_loc in
-                pstr_include ~loc (include_infos ~loc (pmod_structure ~loc (bound_component ~loc description attributes))))
-              (without_component description.pval_attributes)
+                    | Compat -> { item with pstr_desc = Pstr_primitive { description with pval_attributes = rest } })))
         | _ -> super#structure_item item
     end
   in
@@ -2767,5 +2839,5 @@ let () =
          Npm_react.structure
            ~keys:(fun file name ->
              match (List.mem file !hook_modules, List.mem name keyed_hooks) with true, true -> `Given | (true | false), (true | false) -> `Own)
-           (Lazy_import.structure (bound items))) ~position:Before)
+           (Lazy_import.structure (bound (Reach.getters#structure items)))) ~position:Before)
     ~impl:structure ~intf:signature

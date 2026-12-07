@@ -606,6 +606,7 @@ let render instance =
         changed_sources := (match count with 1 -> sources | _ -> Every);
         let child = within rendering (Some instance) definition.render in
         changed_sources := Every;
+        Hook.finish instance.slots;
         match (!rerendering, count < 25) with
         | Once, _ -> child
         | Again, true -> attempt (count + 1)

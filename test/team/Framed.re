@@ -27,8 +27,9 @@ let make = (~wrapper, ~children) => {
   </div>;
 };
 
-/* One branch is a prop, the other an element taken out of an option: the clone stays untraced, since the second
-   element's creation site is not known. Not mounted. */
+/* One branch is a prop, the other an element taken out of an option prop: the exact trace leaves the clone untraced,
+   and the may-analysis finds both from labels, so the clone is plain and both labels are in the fact, where a caller
+   that gives Some(element) is reported unclonable. Not mounted. */
 [@alert "-unsupported"]
 module Partial = {
   [@react.component]

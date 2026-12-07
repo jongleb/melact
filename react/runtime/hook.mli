@@ -22,6 +22,11 @@ type slots
 val slots : unit -> slots
 val rewind : slots -> unit
 
+(** Ends a render that ran to its end. It fails, as React does, when the render called more or fewer
+    hooks than the last one that did: a hook in a loop whose count changed at the end of the
+    component, where no later hook finds the slot of another call site. *)
+val finish : slots -> unit
+
 (** Passes over the next hook, whose value its render does not need. *)
 val skip : slots -> unit
 

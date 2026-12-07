@@ -1,7 +1,15 @@
 open Ppxlib
 open Ast_builder.Default
 
-type t = { labels : string list; traced : Location.t list; literals : Location.t list; misses : Location.t list; checked : Location.t list }
+type given = Element | Optional
+
+type t = {
+  labels : string list;
+  traced : Location.t list;
+  literals : Location.t list;
+  misses : (Location.t * given) list;
+  checked : Location.t list;
+}
 
 let name = "melact.cloned"
 
@@ -19,48 +27,53 @@ let rec bound pattern =
   | Ppat_constraint (inner, _) | Ppat_alias (inner, _) -> bound inner
   | _ -> None
 
+let piped expression =
+  match expression.pexp_desc with
+  | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident "|."; _ }; _ }, [ (_, subject); (_, { pexp_desc = Pexp_apply (callee, given); _ }) ]) ->
+      { expression with pexp_desc = Pexp_apply (callee, (Nolabel, subject) :: given) }
+  | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident "|>"; _ }; _ }, [ (_, subject); (_, { pexp_desc = Pexp_apply (callee, given); _ }) ]) ->
+      { expression with pexp_desc = Pexp_apply (callee, given @ [ (Nolabel, subject) ]) }
+  | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident ("|." | "|>"); _ }; _ }, [ (_, subject); (_, callee) ]) ->
+      { expression with pexp_desc = Pexp_apply (callee, [ (Nolabel, subject) ]) }
+  | _ -> expression
+
+(** Where the elements [expression] evaluates to come from, as syntax shows them; [sources] binds names, by the path
+    they are written with, to where their elements come from. *)
+let rec derived_in sources expression =
+  let expression = piped expression in
+  match (Melhole_compiler.Element.without_jsx expression.pexp_attributes, expression.pexp_desc) with
+  | Some _, _ ->
+      (* A fragment's items are reached through it, as [React.Children] and code that flattens it read them. *)
+      Literal expression.pexp_loc
+      :: List.concat_map (derived_in sources) (Option.value ~default:[] (Melhole_compiler.Element.list_items expression))
+  | None, Pexp_ident { txt; _ } ->
+      List.filter_map (fun (name, origin) -> match String.equal name (Longident.name txt) with true -> Some origin | false -> None) sources
+  | None, Pexp_let (_, bindings, inner) ->
+      derived_in
+        (List.concat_map
+           (fun binding ->
+             Option.fold ~none:[]
+               ~some:(fun variable -> List.map (fun origin -> (variable, origin)) (derived_in sources binding.pvb_expr))
+               (bound binding.pvb_pat))
+           bindings
+        @ sources)
+        inner
+  | None, (Pexp_constraint (inner, _) | Pexp_sequence (_, inner)) -> derived_in sources inner
+  | None, Pexp_function (_, _, Pfunction_body inner) -> derived_in sources inner
+  | None, Pexp_function (_, _, Pfunction_cases (cases, _, _)) -> List.concat_map (fun case -> derived_in sources case.pc_rhs) cases
+  | None, Pexp_apply (callee, arguments) ->
+      (* A function bound by [let] is bound to what it returns, which a call of it gives. *)
+      (match callee.pexp_desc with Pexp_ident _ -> derived_in sources callee | _ -> [])
+      @ List.concat_map (fun (_, argument) -> derived_in sources argument) arguments
+  | None, Pexp_match (_, cases) -> List.concat_map (fun case -> derived_in sources case.pc_rhs) cases
+  | None, Pexp_ifthenelse (_, yes, no) -> derived_in sources yes @ Option.fold ~none:[] ~some:(derived_in sources) no
+  | None, _ -> []
+
 let reached ~of_component sources expression =
   let found = ref [] in
-  let piped expression =
-    match expression.pexp_desc with
-    | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident "|."; _ }; _ }, [ (_, subject); (_, { pexp_desc = Pexp_apply (callee, given); _ }) ]) ->
-        { expression with pexp_desc = Pexp_apply (callee, (Nolabel, subject) :: given) }
-    | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident "|>"; _ }; _ }, [ (_, subject); (_, { pexp_desc = Pexp_apply (callee, given); _ }) ]) ->
-        { expression with pexp_desc = Pexp_apply (callee, given @ [ (Nolabel, subject) ]) }
-    | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident ("|." | "|>"); _ }; _ }, [ (_, subject); (_, callee) ]) ->
-        { expression with pexp_desc = Pexp_apply (callee, [ (Nolabel, subject) ]) }
-    | _ -> expression
-  in
   let rec walk sources expression =
     let expression = piped expression in
     let bind variable origins = List.map (fun origin -> (variable, origin)) origins in
-    let rec derived_in sources expression =
-      let expression = piped expression in
-      match (Melhole_compiler.Element.without_jsx expression.pexp_attributes, expression.pexp_desc) with
-      | Some _, _ -> [ Literal expression.pexp_loc ]
-      | None, Pexp_ident { txt = Lident variable; _ } ->
-          List.filter_map (fun (name, origin) -> match String.equal name variable with true -> Some origin | false -> None) sources
-      | None, Pexp_let (_, bindings, inner) ->
-          derived_in
-            (List.concat_map
-               (fun binding ->
-                 Option.fold ~none:[] ~some:(fun variable -> bind variable (derived_in sources binding.pvb_expr)) (bound binding.pvb_pat))
-               bindings
-            @ sources)
-            inner
-      | None, (Pexp_constraint (inner, _) | Pexp_sequence (_, inner)) -> derived_in sources inner
-      | None, Pexp_apply (_, arguments) ->
-          let rec results lambda =
-            match lambda.pexp_desc with
-            | Pexp_function (_, _, Pfunction_body inner) -> results inner
-            | Pexp_function (_, _, Pfunction_cases (cases, _, _)) -> List.concat_map (fun case -> derived_in sources case.pc_rhs) cases
-            | _ -> derived_in sources lambda
-          in
-          List.concat_map (fun (_, argument) -> match argument.pexp_desc with Pexp_function _ -> results argument | _ -> derived_in sources argument) arguments
-      | None, Pexp_match (_, cases) -> List.concat_map (fun case -> derived_in sources case.pc_rhs) cases
-      | None, Pexp_ifthenelse (_, yes, no) -> derived_in sources yes @ Option.fold ~none:[] ~some:(derived_in sources) no
-      | None, _ -> []
-    in
     let derived expression = derived_in sources expression in
     let reach item = match derived item with [] -> walk sources item | origins -> found := origins @ !found in
     match expression.pexp_desc with
@@ -121,6 +134,20 @@ let reached ~of_component sources expression =
   walk sources expression;
   !found
 
+(** Which literals and labels the untyped pass nominates in the file being rewritten. *)
+type nomination =
+  | Traced_literals  (** Those the untyped trace sees reach a clone. *)
+  | Every_literal  (** Every literal written as a value and every label of the file's components: the file clones, or gives
+                       elements to something that does, and the may-analysis can follow them where syntax cannot. *)
+
+let nominating = ref Traced_literals
+let components = ref []
+
+(** The literals the untyped trace of the whole file sees reach a clone under [Traced_literals], before the rewrite:
+    there it follows a call of a function the file binds earlier into the literals the function returns, which the
+    rewrite of the call's own binding comes too late to nominate. *)
+let reaching = ref []
+
 let candidates ~of_component expression =
   let rec split expression =
     match expression.pexp_desc with
@@ -139,13 +166,82 @@ let candidates ~of_component expression =
   in
   let parameters, body = split expression in
   List.sort_uniq String.compare
-    (List.filter_map (fun origin -> match origin with Label label -> Some label | Literal _ | Blank | Argument _ | Called _ -> None) (reached ~of_component parameters body))
+    (List.filter_map (fun origin -> match origin with Label label -> Some label | Literal _ | Blank | Argument _ | Called _ -> None) (reached ~of_component parameters body)
+    @ match !nominating with
+      | Traced_literals -> []
+      | Every_literal -> List.filter_map (fun (_, origin) -> match origin with Label label -> Some label | Literal _ | Blank | Argument _ | Called _ -> None) parameters)
 
 let literals ~of_component bindings =
+  let written = ref [] in
+  (* A literal written as a value: not what a component renders or a literal holds as a child or a prop, directly or
+     as a branch, which only the page reads. *)
+  let rec visit position expression =
+    match (Melhole_compiler.Element.without_jsx expression.pexp_attributes, expression.pexp_desc, position) with
+    | Some _, Pexp_apply (_, arguments), (`Value | `Rendered) ->
+        (match position with `Value -> written := expression.pexp_loc :: !written | `Rendered -> ());
+        List.iter
+          (fun (_, argument) -> List.iter (visit `Rendered) (Option.value ~default:[ argument ] (Melhole_compiler.Element.list_items argument)))
+          arguments
+    | Some _, _, (`Value | `Rendered) -> List.iter (visit `Rendered) (Option.value ~default:[] (Melhole_compiler.Element.list_items expression))
+    | None, Pexp_function (_, _, Pfunction_body body), `Rendered -> visit `Rendered body
+    | None, Pexp_function (_, _, Pfunction_cases (cases, _, _)), `Rendered -> List.iter (fun case -> visit `Rendered case.pc_rhs) cases
+    | None, (Pexp_constraint (inner, _) | Pexp_sequence (_, inner) | Pexp_let (_, _, inner)), `Rendered -> (
+        visit `Rendered inner;
+        match expression.pexp_desc with
+        | Pexp_sequence (first, _) -> visit `Value first
+        | Pexp_let (_, bindings, _) -> List.iter (fun binding -> visit `Value binding.pvb_expr) bindings
+        | _ -> ())
+    | None, Pexp_ifthenelse (condition, yes, no), `Rendered ->
+        visit `Value condition;
+        List.iter (visit `Rendered) (yes :: Option.to_list no)
+    | None, Pexp_match (scrutinee, cases), `Rendered ->
+        visit `Value scrutinee;
+        List.iter (fun case -> visit `Rendered case.pc_rhs) cases
+    | None, _, (`Value | `Rendered) ->
+        let first = ref `First in
+        (object
+           inherit Ast_traverse.iter as super
+
+           method! expression inner =
+             match !first with
+             | `First ->
+                 first := `Inside;
+                 super#expression inner
+             | `Inside -> visit `Value inner
+        end)
+          #expression
+          expression
+  in
+  (match !nominating with
+  | Traced_literals -> ()
+  | Every_literal ->
+      List.iter
+        (fun binding ->
+          (* A component's [makeProps], built from a binding whose literals were nominated when it was visited. *)
+          match
+            ( List.exists (fun attribute -> String.equal attribute.attr_name.txt "react.component") binding.pvb_attributes,
+              binding.pvb_pat.ppat_desc )
+          with
+          | true, _ -> visit `Rendered binding.pvb_expr
+          | false, Ppat_var { txt; _ }
+            when List.exists (fun (at, props) -> Location.compare at binding.pvb_loc = 0 && String.equal props txt) !components ->
+              ()
+          | false, _ -> visit `Value binding.pvb_expr)
+        bindings);
   List.concat_map
     (fun binding ->
       List.filter_map (fun origin -> match origin with Literal at -> Some at | Label _ | Blank | Argument _ | Called _ -> None) (reached ~of_component [] binding.pvb_expr))
     bindings
+  @ !written
+  @ List.filter
+      (fun (at : Location.t) ->
+        List.exists
+          (fun binding ->
+            String.equal at.loc_start.pos_fname binding.pvb_loc.loc_start.pos_fname
+            && binding.pvb_loc.loc_start.pos_cnum <= at.loc_start.pos_cnum
+            && at.loc_end.pos_cnum <= binding.pvb_loc.loc_end.pos_cnum)
+          bindings)
+      !reaching
 
 let element_kind env type_expr =
   let rec kind answer =
@@ -177,16 +273,6 @@ let of_attributes (attributes : Ocaml_common.Typedtree.attributes) =
           | exception _ -> None)
       | _ -> None)
     attributes
-
-let value_name env path =
-  let open Ocaml_common in
-  List.fold_left
-    (fun name (packed, plain) ->
-      match String.starts_with ~prefix:packed name with
-      | true -> plain ^ String.sub name (String.length packed) (String.length name - String.length packed)
-      | false -> name)
-    (match Env.normalize_value_path None env path with exception _ -> Path.name path | normal -> Path.name normal)
-    [ ("Stdlib__", "Stdlib."); ("Belt__Belt_", "Belt_"); ("Js__Js_", "Js_"); ("Melact_runtime__", "Melact_runtime.") ]
 
 let elements sources (pattern : Ocaml_common.Typedtree.pattern) origins =
   let open Ocaml_common in
@@ -220,11 +306,26 @@ let rec memoized (expression : Ocaml_common.Typedtree.expression) =
         (fun (case : Typedtree.computation Typedtree.case) ->
           match case.c_rhs.exp_desc with
           | Texp_apply ({ exp_desc = Texp_ident (path, _, _); exp_env; _ }, arguments)
-            when String.equal (value_name exp_env path) "Melact_runtime.Memo.store" -> (
+            when String.equal (Reach.value_name exp_env path) "Melact_runtime.Memo.store" -> (
               match given arguments with [ _; _; _; (_, value) ] -> Some value | _ -> None)
           | _ -> None)
         cases
   | _ -> None
+
+(** What a function written where a [let] binds it returns, through the cell that keeps the function. *)
+let rec returned_by (expression : Ocaml_common.Typedtree.expression) =
+  match expression.exp_desc with
+  | Texp_function (_, Tfunction_body body) -> Some (Option.value ~default:body (returned_by body))
+  | Texp_function (_, Tfunction_cases _) -> None
+  | _ -> Option.bind (memoized expression) returned_by
+
+(** [sources] with what a [let] binds: a name bound to a function, to where what it returns comes from, and the
+    elements of any other pattern, to where its value comes from. *)
+let bound_in ~derived sources (binding : Ocaml_common.Typedtree.value_binding) =
+  match (binding.vb_pat.pat_desc, returned_by binding.vb_expr) with
+  | Tpat_var (ident, _, _), Some result ->
+      Option.fold ~none:sources ~some:(fun origins -> List.map (fun origin -> (ident, origin)) origins @ sources) (derived result)
+  | _, (Some _ | None) -> Option.fold ~none:sources ~some:(elements sources binding.vb_pat) (derived binding.vb_expr)
 
 let rec derivation ~passes ~blank sources (expression : Ocaml_common.Typedtree.expression) =
   let open Ocaml_common in
@@ -239,10 +340,12 @@ let rec derivation ~passes ~blank sources (expression : Ocaml_common.Typedtree.e
       (List.fold_left
          (fun all (bound, origin) ->
            Option.bind all (fun all ->
-               match (Ident.same bound ident, origin) with
-               | false, _ -> Some all
-               | true, Argument at -> Some (Called at :: all)
-               | true, (Label _ | Literal _ | Blank | Called _) -> None))
+               match (Ident.same bound ident, origin, blank) with
+               | false, _, _ -> Some all
+               | true, Argument at, _ -> Some (Called at :: all)
+               (* A function bound by [let] is bound to what it returns. *)
+               | true, (Label _ | Literal _), _ | true, Blank, `Clonable -> Some (origin :: all)
+               | true, Blank, `Unknown | true, Called _, _ -> None))
          (Some []) sources)
       (fun found -> match found with [] -> None | _ :: _ -> Some found)
   in
@@ -259,21 +362,16 @@ let rec derivation ~passes ~blank sources (expression : Ocaml_common.Typedtree.e
                 (fun all origin ->
                   Option.bind all (fun all -> match origin with Blank -> None | Label _ | Literal _ | Argument _ | Called _ -> Some (origin :: all)))
                 (Some []) origins))
-  | Texp_ident (path, _, _) when String.equal (value_name expression.exp_env path) "React.null" -> (
+  | Texp_ident (path, _, _) when String.equal (Reach.value_name expression.exp_env path) "React.null" -> (
       match blank with `Clonable -> Some [ Blank ] | `Unknown -> None)
   | Texp_let (_, bindings, body) ->
-      derived_in
-        (List.fold_left
-           (fun inner (binding : Typedtree.value_binding) ->
-             Option.fold ~none:inner ~some:(elements inner binding.vb_pat) (derived binding.vb_expr))
-           sources bindings)
-        body
+      derived_in (List.fold_left (bound_in ~derived) sources bindings) body
   | Texp_sequence (_, body) -> derived body
   | Texp_ifthenelse (_, yes, Some no) -> every [ yes; no ]
   | Texp_match _ when Option.is_some (memoized expression) -> Option.bind (memoized expression) derived
   | Texp_match (_, cases, _, _) -> every (List.map (fun (case : Typedtree.computation Typedtree.case) -> case.c_rhs) cases)
   | Texp_apply ({ exp_desc = Texp_ident (path, _, description); exp_env; _ }, arguments) -> (
-      match (value_name exp_env path, List.map snd (given arguments)) with
+      match (Reach.value_name exp_env path, List.map snd (given arguments)) with
       | "React.clonable", _ -> Some [ Literal expression.exp_loc ]
       | ( "React.Children.only" | "React.Children.toArray" | "Stdlib.Array.get" | "Stdlib.Array.unsafe_get" | "Stdlib.List.hd" | "Stdlib.List.nth"
         | "Stdlib.Option.get" | "Belt_Array.getExn" | "Belt_Array.getUnsafe" | "Belt_List.headExn" | "Belt_List.getExn" | "Belt_Array.keep"
@@ -307,6 +405,11 @@ let rec derivation ~passes ~blank sources (expression : Ocaml_common.Typedtree.e
                         | Blank -> ( match blank with `Clonable -> Some [ Blank ] | `Unknown -> None)
                         | Label _ | Literal _ -> None)))
                 (Some []) fact))
+  | Texp_construct (_, constructor, held) -> (
+      match Types.get_desc constructor.cstr_res with
+      (* An option's elements are those it holds: none in the [None] the compiler gives an optional label left out. *)
+      | Types.Tconstr (path, _, _) when Path.same path Predef.path_option -> every held
+      | _ -> None)
   | _ -> None
 
 let traced ~known ~passes ~seeded (expression : Ocaml_common.Typedtree.expression) =
@@ -322,12 +425,7 @@ let traced ~known ~passes ~seeded (expression : Ocaml_common.Typedtree.expressio
     match expression.exp_desc with
     | Texp_let (_, bindings, body) ->
         List.iter (fun (binding : Typedtree.value_binding) -> walk sources binding.vb_expr) bindings;
-        walk
-          (List.fold_left
-             (fun sources (binding : Typedtree.value_binding) ->
-               Option.fold ~none:sources ~some:(elements sources binding.vb_pat) (derivation ~passes ~blank:`Clonable sources binding.vb_expr))
-             sources bindings)
-          body
+        walk (List.fold_left (bound_in ~derived:(derivation ~passes ~blank:`Clonable sources)) sources bindings) body
     | Texp_match (scrutinee, cases, _, _) ->
         walk sources scrutinee;
         List.iter
@@ -342,12 +440,12 @@ let traced ~known ~passes ~seeded (expression : Ocaml_common.Typedtree.expressio
           cases
     | Texp_apply (({ exp_desc = Texp_ident (path, _, _); exp_env; _ } as callee), arguments) -> (
         let callee, arguments =
-          match (value_name exp_env path, given arguments) with
+          match (Reach.value_name exp_env path, given arguments) with
           | ("Stdlib.|>" | "|."), [ (_, subject); (_, { exp_desc = Texp_apply (inner, more); _ }) ] -> (inner, given more @ [ (Asttypes.Nolabel, subject) ])
           | _, plain -> (callee, plain)
         in
         let name, cloned =
-          match callee.exp_desc with Texp_ident (path, _, description) -> (value_name callee.exp_env path, known description) | _ -> ("", [])
+          match callee.exp_desc with Texp_ident (path, _, description) -> (Reach.value_name callee.exp_env path, known description) | _ -> ("", [])
         in
         match (name, arguments) with
         | "React.cloneElement", (_, element) :: rest ->
@@ -363,17 +461,27 @@ let traced ~known ~passes ~seeded (expression : Ocaml_common.Typedtree.expressio
               (fun (label, (argument : Typedtree.expression)) ->
                 match label with
                 | (Asttypes.Labelled forwarded | Asttypes.Optional forwarded) when List.mem forwarded cloned ->
+                    (* An option is told by what it holds: the element in a [Some], the one the compiler makes for
+                       [~label] given to an optional label included, which shares that element's location; nothing in
+                       [None]. Only an option the scan cannot open is given as one. *)
+                    let rec held (item : Typedtree.expression) =
+                      match (item.exp_desc, Types.get_desc (Ctype.expand_head_opt item.exp_env item.exp_type)) with
+                      | Texp_construct (_, _, inner), Types.Tconstr (path, _, _) when Path.same path Predef.path_option ->
+                          List.concat_map held inner
+                      | _, Types.Tconstr (path, _, _) when Path.same path Predef.path_option -> [ (item, Optional) ]
+                      | _, _ -> [ (item, Element) ]
+                    in
                     List.iter
-                      (fun (item : Typedtree.expression) ->
+                      (fun ((item : Typedtree.expression), given) ->
+                        (* Every memoized element shares the location of its cell; it is told by what is stored. *)
+                        let at = Option.fold ~none:item.exp_loc ~some:(fun (stored : Typedtree.expression) -> stored.exp_loc) (memoized item) in
                         Option.fold
-                          ~none:(misses := item.exp_loc :: !misses)
+                          ~none:(misses := (at, given) :: !misses)
                           ~some:(fun origins ->
-                            checked := item.exp_loc :: !checked;
+                            checked := at :: !checked;
                             found := origins @ !found)
                           (derivation ~passes ~blank:`Clonable sources item))
-                      (match argument.exp_desc with
-                      | Texp_array (_, items) | Texp_apply (_, [ (_, Typedtree.Arg { exp_desc = Texp_array (_, items); _ }) ]) -> items
-                      | _ -> [ argument ]);
+                      (List.concat_map held (Reach.items argument));
                     walk sources argument
                 | _ -> (
                     match (source, argument.exp_desc) with
@@ -428,6 +536,8 @@ let returned ~passes (expression : Ocaml_common.Typedtree.expression) =
     | _ -> ([], expression)
   in
   match parameters expression with
+  (* A value bound to another value returns what that value returns. *)
+  | [], { exp_desc = Texp_ident (_, _, description); _ } -> passes description
   | [], _ -> None
   | given, body ->
       Option.bind
@@ -498,21 +608,139 @@ let passes_of (attributes : Ocaml_common.Typedtree.attributes) =
 
 let environment = lazy (match Ocaml_common.Compmisc.initial_env () with environment -> Some environment | exception _ -> None)
 
+let described names =
+  Option.bind (Ocaml_common.Longident.unflatten names) (fun lid ->
+      Option.bind (Lazy.force environment) (fun environment ->
+          match Ocaml_common.Env.lookup_value ~use:false ~loc:Ocaml_common.Location.none lid environment with
+          | exception _ -> None
+          | _, description -> Some description))
+
 let imported path =
   Option.value ~default:[]
-    (Option.bind (Ocaml_common.Longident.unflatten (Longident.flatten_exn path)) (fun lid ->
-         Option.bind (Lazy.force environment) (fun environment ->
-             match Ocaml_common.Env.lookup_value ~use:false ~loc:Ocaml_common.Location.none lid environment with
-             | exception _ -> None
-             | _, description -> of_attributes description.val_attributes)))
+    (Option.bind (described (Longident.flatten_exn path)) (fun description -> of_attributes description.val_attributes))
 
-let components = ref []
+let nominate ~props structure =
+  let seen = Hashtbl.create 16 and found = ref Traced_literals in
+  let cloning path =
+    let names = Longident.flatten_exn path in
+    match Hashtbl.find_opt seen names with
+    | Some known -> known
+    | None ->
+        let known =
+          match described names with
+          | None -> Traced_literals
+          | Some description -> (
+              match
+                List.exists (fun (flow : Reach.flow) -> match flow.target with Into_clone -> true | Into _ | Into_result -> false)
+                  (Option.value ~default:[] (Reach.of_attributes description.val_attributes))
+              with
+              | true -> Every_literal
+              | false -> Traced_literals)
+        in
+        Hashtbl.replace seen names known;
+        known
+  in
+  (object
+     inherit Ast_traverse.iter as super
+
+     method! expression expression =
+       (match expression.pexp_desc with
+       | Pexp_ident { txt; _ } when String.equal (Longident.last_exn txt) "cloneElement" -> found := Every_literal
+       | Pexp_ident { txt = Ldot _ as txt; _ } -> (
+           match cloning txt with Every_literal -> found := Every_literal | Traced_literals -> ())
+       | _ -> ());
+       super#expression expression
+  end)
+    #structure structure;
+  nominating := !found;
+  reaching :=
+    match !found with
+    | Every_literal -> []
+    | Traced_literals ->
+        let cloning = ref [] and nominated = ref [] in
+        let of_component builder = Option.value ~default:(imported builder) (List.assoc_opt (Longident.name builder) !cloning) in
+        (* What the items of [structure] bind, under [outer]: each function, by the path it is called by after them, to
+           where the elements it returns come from. *)
+        let rec bound_by modules outer structure =
+          List.fold_left
+            (fun own item ->
+              let shadowing entries = entries @ List.filter (fun (called, _) -> not (List.mem_assoc called entries)) own in
+              let sources = own @ List.filter (fun (called, _) -> not (List.mem_assoc called own)) outer in
+              match item.pstr_desc with
+              | Pstr_value (_, bindings) ->
+                  List.iter
+                    (fun binding ->
+                      nominated :=
+                        List.filter_map
+                          (fun origin -> match origin with Literal at -> Some at | Label _ | Blank | Argument _ | Called _ -> None)
+                          (reached ~of_component sources binding.pvb_expr)
+                        @ !nominated;
+                      match
+                        ( List.exists (fun attribute -> String.equal attribute.attr_name.txt "react.component") binding.pvb_attributes,
+                          bound binding.pvb_pat )
+                      with
+                      | true, Some name -> (
+                          match candidates ~of_component binding.pvb_expr with
+                          | [] -> ()
+                          | labels ->
+                              cloning :=
+                                List.map
+                                  (fun prefix -> (String.concat "." (prefix @ [ props name ]), labels))
+                                  (List.init (List.length modules + 1) (fun taken -> List.rev (List.filteri (fun index _ -> index < taken) modules)))
+                                @ !cloning)
+                      | true, None | false, (Some _ | None) -> ())
+                    bindings;
+                  shadowing
+                    (List.concat_map
+                       (fun binding ->
+                         match (binding.pvb_expr.pexp_desc, bound binding.pvb_pat) with
+                         | (Pexp_function _ | Pexp_constraint ({ pexp_desc = Pexp_function _; _ }, _)), Some name ->
+                             List.map (fun origin -> (name, origin)) (derived_in sources binding.pvb_expr)
+                         | _, (Some _ | None) -> [])
+                       bindings)
+              | Pstr_module { pmb_name = { txt = Some name; _ }; pmb_expr; _ } ->
+                  let rec inside expression =
+                    match expression.pmod_desc with
+                    | Pmod_structure structure -> bound_by (name :: modules) sources structure
+                    | Pmod_constraint (expression, _) -> inside expression
+                    | _ -> []
+                  in
+                  shadowing (List.map (fun (called, origin) -> (name ^ "." ^ called, origin)) (inside pmb_expr))
+              | _ -> own)
+            [] structure
+        in
+        ignore (bound_by [] [] structure);
+        !nominated
+
+let declared binding =
+  match binding.pvb_pat.ppat_desc with
+  | Ppat_var _ ->
+      let facts, rest =
+        List.partition
+          (fun attribute -> String.equal attribute.attr_name.txt passes_name || String.equal attribute.attr_name.txt Reach.name)
+          binding.pvb_attributes
+      in
+      { binding with pvb_attributes = rest; pvb_pat = { binding.pvb_pat with ppat_attributes = facts @ binding.pvb_pat.ppat_attributes } }
+  | _ -> binding
 
 let labels_in found (description : Ocaml_common.Types.value_description) =
   Option.value ~default:[]
     (Option.fold
        ~none:(List.find_map (fun (_, at, scan) -> match Location.compare at description.val_loc with 0 -> Some scan.labels | _ -> None) found)
        ~some:Option.some (of_attributes description.val_attributes))
+
+(** Both analyses of a typed file. *)
+type scan = {
+  found : (Location.t * Location.t * t) list;
+  whole : t;
+  helpers : (Location.t * origin list) list;
+  reached : Reach.t;
+  more : Ocaml_common.Types.value_description -> string list;
+      (** The labels the may-analysis adds to a component of this file. *)
+  aliases : (Location.t * string list) list;
+      (** By the location of its name, a value of a structure bound to another whose fact clones labels: those labels,
+          which it carries to the [.cmi] as the value it names does. *)
+}
 
 let scanned =
   let cached = ref None in
@@ -545,33 +773,69 @@ let scanned =
           }
         in
         functions.structure functions typed;
-        let found = ref [] in
-        let iterator =
-          {
-            Ocaml_common.Tast_iterator.default_iterator with
-            value_binding =
-              (fun self (binding : Ocaml_common.Typedtree.value_binding) ->
-                (match binding.vb_pat.pat_desc with
-                | Ocaml_common.Typedtree.Tpat_var (ident, _, _)
-                  when List.exists
-                         (fun (at, props) -> Location.compare at binding.vb_loc = 0 && String.equal props (Ocaml_common.Ident.name ident))
-                         !components ->
-                    found :=
-                      (binding.vb_loc, binding.vb_pat.pat_loc, traced ~known:(labels_in !found) ~passes ~seeded:`Labels binding.vb_expr) :: !found
-                | _ -> ());
-                Ocaml_common.Tast_iterator.default_iterator.value_binding self binding);
-          }
+        (* The exact trace of every component and every expression, knowing [more] labels cloned beside those found. *)
+        let exact more =
+          let found = ref [] in
+          let known description = labels_in !found description @ more description in
+          let iterator =
+            {
+              Ocaml_common.Tast_iterator.default_iterator with
+              value_binding =
+                (fun self (binding : Ocaml_common.Typedtree.value_binding) ->
+                  (match binding.vb_pat.pat_desc with
+                  | Ocaml_common.Typedtree.Tpat_var (ident, _, _)
+                    when List.exists
+                           (fun (at, props) -> Location.compare at binding.vb_loc = 0 && String.equal props (Ocaml_common.Ident.name ident))
+                           !components ->
+                      found := (binding.vb_loc, binding.vb_pat.pat_loc, traced ~known ~passes ~seeded:`Labels binding.vb_expr) :: !found
+                  | _ -> ());
+                  Ocaml_common.Tast_iterator.default_iterator.value_binding self binding);
+            }
+          in
+          iterator.structure iterator typed;
+          let loose = ref [] in
+          let everywhere =
+            { Ocaml_common.Tast_iterator.default_iterator with expr = (fun _ expression -> loose := traced ~known ~passes ~seeded:`Unseeded expression :: !loose) }
+          in
+          everywhere.structure everywhere typed;
+          (!found, List.map (fun (_, _, scan) -> scan) !found @ !loose)
         in
-        iterator.structure iterator typed;
-        let loose = ref [] in
-        let everywhere =
-          {
-            Ocaml_common.Tast_iterator.default_iterator with
-            expr = (fun _ expression -> loose := traced ~known:(labels_in !found) ~passes ~seeded:`Unseeded expression :: !loose);
-          }
+        let first, scans = exact (fun _ -> []) in
+        let reached =
+          Reach.analyse
+            ~passes:(fun description ->
+              Option.map
+                (List.filter_map (fun origin ->
+                     match origin with
+                     | Argument at | Called at -> Some { Reach.source = Given at; target = Into_result }
+                     | Blank -> Some { Reach.source = Null; target = Into_result }
+                     | Label _ | Literal _ -> None))
+                (passes description))
+            ~cloned:(labels_in first)
+            ~interface:
+              (let written = ref None in
+               let iterator =
+                 {
+                   Ocaml_common.Tast_iterator.default_iterator with
+                   expr =
+                     (fun self (expression : Ocaml_common.Typedtree.expression) ->
+                       match (!written, String.equal expression.exp_loc.loc_start.pos_fname Location.none.loc_start.pos_fname) with
+                       | None, false -> written := Some expression.exp_loc.loc_start.pos_fname
+                       | Some _, (true | false) | None, true -> Ocaml_common.Tast_iterator.default_iterator.expr self expression);
+                 }
+               in
+               iterator.structure iterator typed;
+               fun path ->
+                 Option.bind !written (fun file ->
+                     described (String.capitalize_ascii (Filename.remove_extension (Filename.basename file)) :: path)))
+            ~components:!components
+            ~traced:(List.concat_map (fun scan -> scan.traced) scans)
+            ~checked:(List.concat_map (fun scan -> scan.checked) scans) typed
         in
-        everywhere.structure everywhere typed;
-        let scans = List.map (fun (_, _, scan) -> scan) !found @ !loose in
+        let more (description : Ocaml_common.Types.value_description) =
+          List.concat_map (fun (at, labels) -> match Location.compare at description.val_loc with 0 -> labels | _ -> []) reached.labels
+        in
+        let found, scans = match reached.labels with [] -> (first, scans) | _ :: _ -> exact more in
         let whole =
           {
             labels = List.sort_uniq String.compare (List.concat_map (fun scan -> scan.labels) scans);
@@ -579,50 +843,107 @@ let scanned =
             literals = List.concat_map (fun scan -> scan.literals) scans;
             misses =
               (let checked = List.concat_map (fun scan -> scan.checked) scans in
-               List.sort_uniq Location.compare
+               (* An element the exact trace cannot see is not reported where the may-analysis finds every element that
+                  may be it clonable. *)
+               List.sort_uniq
+                 (fun (one, _) (other, _) -> Location.compare one other)
                  (List.filter
-                    (fun at -> not (List.exists (fun seen -> Location.compare seen at = 0) checked))
+                    (fun (at, _) -> not (List.exists (fun seen -> Location.compare seen at = 0) (checked @ reached.accepted)))
                     (List.concat_map (fun scan -> scan.misses) scans)));
             checked = List.concat_map (fun scan -> scan.checked) scans;
           }
         in
-        cached := Some (file, (!found, whole, !helpers));
-        (!found, whole, !helpers)
+        let aliases = ref [] in
+        let bound =
+          {
+            Ocaml_common.Tast_iterator.default_iterator with
+            structure_item =
+              (fun self (item : Ocaml_common.Typedtree.structure_item) ->
+                (match item.str_desc with
+                | Tstr_value (_, bindings) ->
+                    List.iter
+                      (fun (binding : Ocaml_common.Typedtree.value_binding) ->
+                        match (binding.vb_pat.pat_desc, binding.vb_expr.exp_desc) with
+                        | Tpat_var (_, name, _), Texp_ident (_, _, description) -> (
+                            match List.sort_uniq String.compare (labels_in found description @ more description) with
+                            | [] -> ()
+                            | labels -> aliases := (name.loc, labels) :: !aliases)
+                        | _ -> ())
+                      bindings
+                | _ -> ());
+                Ocaml_common.Tast_iterator.default_iterator.structure_item self item);
+          }
+        in
+        bound.structure bound typed;
+        let scan = { found; whole; helpers = !helpers; reached; more; aliases = !aliases } in
+        cached := Some (file, scan);
+        scan
 
-let in_file file =
-  let found, _, _ = scanned file in
-  List.map (fun (at, _, scan) -> (at, scan)) found
-
-let whole file =
-  let _, whole, _ = scanned file in
-  whole
+let in_file file = List.map (fun (at, _, scan) -> (at, scan)) (scanned file).found
+let whole file = (scanned file).whole
 
 let known file description =
-  let found, _, _ = scanned file in
-  labels_in found description
+  let scan = scanned file in
+  List.sort_uniq String.compare (labels_in scan.found description @ scan.more description)
+
+let labels file at =
+  let scan = scanned file in
+  List.sort_uniq String.compare
+    (List.concat_map
+       (fun (binding, named, found) ->
+         match Location.compare binding at with
+         | 0 -> found.labels @ List.concat_map (fun (other, labels) -> match Location.compare other named with 0 -> labels | _ -> []) scan.reached.labels
+         | _ -> [])
+       scan.found)
+
+let plain file =
+  let scan = scanned file in
+  scan.whole.traced @ scan.reached.plain
+
+let kept file =
+  let scan = scanned file in
+  scan.whole.literals @ scan.reached.literals
 
 let flagged file structure =
-  let _, whole, helpers = scanned file in
-  let rec mapper misses =
+  let scan = scanned file in
+  let rec mapper wrapped =
     object
       inherit Ast_traverse.map as super
 
       method! expression expression =
         Option.fold ~none:(super#expression expression)
-          ~some:(fun at ->
+          ~some:(fun (at, wrapper) ->
             let loc = expression.pexp_loc in
-            [%expr React.unclonable [%e (mapper (List.filter (fun other -> Location.compare other at <> 0) misses))#expression expression]])
-          (List.find_opt (fun at -> Location.compare at expression.pexp_loc = 0) misses)
+            let inner = (mapper (List.filter (fun (other, _) -> Location.compare other at <> 0) wrapped))#expression expression in
+            match wrapper with
+            | `Label Element -> [%expr React.unclonable [%e inner]]
+            | `Label Optional -> [%expr Stdlib.Option.map React.unclonable [%e inner]]
+            | `Argument -> [%expr React.unclonableArgument [%e inner]]
+            | `Module -> [%expr React.unclonableModule (); [%e inner]])
+          (List.find_opt (fun (at, _) -> Location.compare at expression.pexp_loc = 0) wrapped)
 
       method! value_binding binding =
         let binding = super#value_binding binding in
         match binding.pvb_pat.ppat_desc with
         | Ppat_var { loc; _ } ->
-            Option.fold ~none:binding
-              ~some:(fun fact ->
-                { binding with pvb_pat = { binding.pvb_pat with ppat_attributes = passes_fact ~loc fact :: binding.pvb_pat.ppat_attributes } })
-              (List.find_map (fun (at, fact) -> match Location.compare at loc with 0 -> Some fact | _ -> None) helpers)
+            let attributes =
+              (match
+                 ( List.exists (fun attribute -> String.equal attribute.attr_name.txt passes_name) binding.pvb_pat.ppat_attributes,
+                   List.find_map (fun (at, fact) -> match Location.compare at loc with 0 -> Some fact | _ -> None) scan.helpers )
+               with
+              | false, Some fact -> [ passes_fact ~loc fact ]
+              | true, (Some _ | None) | false, None -> [])
+              @ List.filter_map
+                  (fun (at, flows) -> match Location.compare at loc with 0 -> Some (Reach.fact ~loc flows) | _ -> None)
+                  scan.reached.facts
+              @ List.filter_map (fun (at, labels) -> match Location.compare at loc with 0 -> Some (fact ~loc labels) | _ -> None) scan.aliases
+            in
+            { binding with pvb_pat = { binding.pvb_pat with ppat_attributes = attributes @ binding.pvb_pat.ppat_attributes } }
         | _ -> binding
     end
   in
-  (mapper whole.misses)#structure structure
+  (mapper
+     (List.map (fun (at, given) -> (at, `Label given)) scan.whole.misses
+     @ List.map (fun at -> (at, `Argument)) scan.reached.reported
+     @ List.map (fun at -> (at, `Module)) scan.reached.packed))
+    #structure structure

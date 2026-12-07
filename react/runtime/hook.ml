@@ -3,7 +3,10 @@ type 'a key = Key of 'a Type.Id.t [@@unboxed]
 (** A hook's value with the key of the call site that made it. *)
 type slot = Slot : 'a key * 'a -> slot
 
-type slots = { mutable items : slot array; mutable count : int; mutable cursor : int }
+(** How many hooks the last render that ran to its end called. *)
+type finished = Unfinished | Finished of int
+
+type slots = { mutable items : slot array; mutable count : int; mutable cursor : int; mutable finished : finished }
 
 let key () = Key (Type.Id.make ())
 
@@ -12,7 +15,15 @@ external unchecked : unit key -> 'a key = "%identity"
 type dependency
 
 external listed : 'tuple -> dependency array = "%identity"
-let slots () = { items = [||]; count = 0; cursor = 0 }
+let slots () = { items = [||]; count = 0; cursor = 0; finished = Unfinished }
+
+let finish slots =
+  match slots.finished with
+  | Unfinished -> slots.finished <- Finished slots.cursor
+  | Finished called when called = slots.cursor -> ()
+  | Finished called when called < slots.cursor ->
+      Js.Exn.raiseError "melact: a component called more hooks than in its previous render"
+  | Finished _ -> Js.Exn.raiseError "melact: a component called fewer hooks than in its previous render"
 let rewind slots = slots.cursor <- 0
 let skip slots = slots.cursor <- slots.cursor + 1
 let position slots = slots.cursor

@@ -941,7 +941,9 @@ let list children =
   in
   match children with
   | [] -> many []
-  | _ :: _ -> Option.fold ~none:(many children) ~some:keyed (entries [] children)
+  | _ :: _ ->
+      (* [items] reads the keyed children themselves: a clone needs what each one carries, which a new [with_key] lacks. *)
+      Option.fold ~none:(many children) ~some:(fun entries -> { (keyed entries) with shape = Many children }) (entries [] children)
 
 let rec items child =
   match child.shape with

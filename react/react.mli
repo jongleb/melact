@@ -5,20 +5,20 @@
 (** A piece of UI. *)
 type element
 
-external of_child : Melhole.View.child -> element = "%identity"
-external to_child : element -> Melhole.View.child = "%identity"
+external of_child : Melhole.View.child -> element = "%identity" [@@melact.passes [ 0 ]] [@@melact.flows [ (0, result) ]]
+external to_child : element -> Melhole.View.child = "%identity" [@@melact.passes [ 0 ]] [@@melact.flows [ (0, result) ]]
 
 (** Called once by every file melact-ppx compiles. reason-react's [React] has no such value, so a
     build where its [React] shadows Melact's fails to compile, or, if only the JavaScript import went
     to reason-react's file, fails as the module loads, with this name in the message. *)
 val reason_react_is_also_in_this_build_remove_it : unit -> unit
 
-val null : element
+val null : element [@@melact.flows [ (null, result) ]]
 val string : string -> element
 val int : int -> element
 val float : float -> element
-val array : element array -> element
-val list : element list -> element
+val array : element array -> element [@@melact.flows [ (0, result); (list, result) ]]
+val list : element list -> element [@@melact.flows [ (0, result); (list, result) ]]
 
 (** A mutable box that survives renders. *)
 type 'value ref = { mutable current : 'value }
@@ -56,9 +56,10 @@ module Context : sig
 end
 
 module Fragment : sig
-  external makeProps : children:element -> ?key:string -> unit -> < children : element > Js.t = "" [@@mel.obj]
+  external makeProps : children:element -> ?key:string -> unit -> < children : element > Js.t = ""
+  [@@mel.obj] [@@melact.flows [ (0, result) ]]
 
-  val make : < children : element > Js.t component
+  val make : < children : element > Js.t component [@@melact.passes [ 0 ]] [@@melact.flows [ (0, result) ]]
 end
 
 module StrictMode : sig
@@ -77,13 +78,13 @@ module Suspense : sig
 end
 
 module Children : sig
-  val map : element -> (element -> element) -> element
-  val mapWithIndex : element -> (element -> int -> element) -> element
-  val forEach : element -> (element -> unit) -> unit
-  val forEachWithIndex : element -> (element -> int -> unit) -> unit
+  val map : element -> (element -> element) -> element [@@melact.flows [ (0, 1); (1, result); (unknown, result) ]]
+  val mapWithIndex : element -> (element -> int -> element) -> element [@@melact.flows [ (0, 1); (1, result); (unknown, result) ]]
+  val forEach : element -> (element -> unit) -> unit [@@melact.flows [ (0, 1) ]]
+  val forEachWithIndex : element -> (element -> int -> unit) -> unit [@@melact.flows [ (0, 1) ]]
   val count : element -> int
-  val only : element -> element
-  val toArray : element -> element array
+  val only : element -> element [@@melact.passes [ 0 ]]
+  val toArray : element -> element array [@@melact.flows [ (read 0, result) ]]
 end
 
 module Ref : sig
@@ -106,6 +107,9 @@ val jsxs : 'props component -> 'props -> element
 val jsxKeyed : 'props component -> 'props -> ?key:string -> unit -> element
 val jsxsKeyed : 'props component -> 'props -> ?key:string -> unit -> element
 
+(** [keyed key element]: [element] under [key], as JSX writes [key=…]; a keyed fragment still answers as a fragment. *)
+val keyed : string -> element -> element [@@melact.passes [ 1 ]] [@@melact.flows [ (1, result) ]]
+
 (** [cloneElement element props]: [element] as its creation site would build it with [props] over its own, as
     React's; melact-ppx compiles the sites whose elements reach a clone so that they can be built again. *)
 val cloneElement : element -> 'props -> element
@@ -125,10 +129,10 @@ val recording : string array -> 'f -> 'f
 val describing : 'props -> element array -> 'props
 
 (** [overriding overrides name]: the prop a clone gives for [name], if it gives one. *)
-val overriding : overrides -> string -> 'value option
+val overriding : overrides -> string -> 'value option [@@melact.passes []]
 
 (** [overriding_optional overrides name]: the prop a clone gives for an optional label [name], [None] for undefined. *)
-val overriding_optional : overrides -> string -> 'value option option
+val overriding_optional : overrides -> string -> 'value option option [@@melact.passes []]
 
 (** [overridden props overrides]: a DOM element's props object with a clone's props over it. *)
 val overridden : 'props -> overrides -> 'props
@@ -145,6 +149,15 @@ val useContext : 'value Context.t -> 'value
 (** [unclonable element]: [element], where melact-ppx reports it given to a cloned label without being traced. *)
 val unclonable : element -> element
 [@@alert unclonable "melact: a component clones the elements given in this label, and melact-ppx cannot see this one written as JSX (a call's result, an element from an option, a list or another module), so React.cloneElement throws on it at run time: write it as JSX here, bind it with let or match in this function, or pass on a label of this component that its callers write as JSX"]
+
+(** [unclonableArgument value]: [value], where melact-ppx reports it given to a function that may clone its elements. *)
+val unclonableArgument : 'value -> 'value
+[@@alert unclonable "melact: a function clones the elements given here, and melact-ppx cannot see that each of them was written as JSX where it could compile it clonable (some may come from a call's result, JavaScript or another module), so React.cloneElement may throw on them at run time: write them as JSX here, or pass on a label or an argument of this function"]
+
+(** [unclonableModule ()], put before a module packed under a type that lacks the fact by which a function of it leaves
+    elements it clones to its callers, which melact-ppx reports. *)
+val unclonableModule : unit -> unit
+[@@alert unclonable "melact: a function of this module leaves the elements it clones to its callers, by a [@melact.flows] or [@melact.cloned] fact the module type here lacks, so no caller through this type is checked and React.cloneElement may throw on what they give: copy the fact onto the value in the module type"]
 
 (** The slot of a [useState] or [useReducer] call. *)
 type ('state, 'action) state

@@ -36,7 +36,28 @@ let list elements = array (Array.of_list elements)
 module Fragment = struct
   external makeProps : children:element -> ?key:string -> unit -> < children : element > Js.t = "" [@@mel.obj]
 
-  let make props = props##children
+  (* The children written as they are, in a new element that answers React's element fields as a fragment does: its
+     [type] is the symbol every React engine registers as [Fragment], its [props.children] the children. Nothing,
+     which is no object, is shown as an empty list. As React's, a clone of it is a fragment again: the props it is
+     given stay on the fragment, [children] among them replacing its children, and none reaches the children; the
+     children's own clone is not kept on it. *)
+  let make props =
+    ([%mel.raw
+       {|function (children, nothing) {
+          var fragment = function (kids, given) {
+            var shown = kids !== null && typeof kids === "object" ? kids : nothing;
+            var made = Object.assign({}, shown, { type: Symbol.for("react.fragment"), props: Object.assign({}, given, { children: kids }) });
+            made.melactClone = {
+              make: function (more) { return fragment(more.children !== undefined ? more.children : children, more); },
+              given: given
+            };
+            return made;
+          };
+          return fragment(children, {});
+        }|}]
+      : element -> element -> element)
+      props##children
+      (of_child (Melhole_server.list []))
 end
 
 module StrictMode = struct
@@ -158,6 +179,8 @@ let overriding_optional overrides name = Option.map Js.Undefined.toOption (Js.Di
 let overridden : 'props -> overrides -> 'props = [%mel.raw {|function (props, overrides) { return Object.assign({}, props, overrides); }|}]
 let cloneElementUntraced element props = cloneElement element props
 let unclonable element = element
+let unclonableArgument value = value
+let unclonableModule () = ()
 
 let setDisplayName _ _ = ()
 let displayName _ = None

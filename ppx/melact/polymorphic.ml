@@ -73,8 +73,35 @@ let kept pattern value rest =
         in
         List.sort_uniq compare (finder#expression rest [])
       in
-      match (parameters, slots) with
-      | `Open, _ :: _ :: _ ->
+      (* A use where a type is rigid, under [type a.], [fun (type a)] or a binding annotated ['a.], needs the binding
+         generalized even when it is the only one: a cell's type would have to be that rigid type, out of its scope. *)
+      let rigid =
+        let used expression = match Free.use name expression with Free.Fields [] -> false | Free.Fields (_ :: _) | Free.Whole -> true in
+        object
+          inherit [bool] Ast_traverse.fold as super
+
+          method! expression expression found =
+            match (found, expression.pexp_desc) with
+            | true, _ -> true
+            | false, Pexp_newtype (_, inner) -> used inner
+            | false, Pexp_function (params, _, _)
+              when List.exists (fun param -> match param.pparam_desc with Pparam_newtype _ -> true | Pparam_val _ -> false) params ->
+                used expression
+            | false, Pexp_let (_, bindings, _)
+              when List.exists
+                     (fun binding ->
+                       match binding.pvb_constraint with
+                       | Some (Pvc_constraint { locally_abstract_univars = _ :: _; _ })
+                       | Some (Pvc_constraint { typ = { ptyp_desc = Ptyp_poly (_ :: _, _); _ }; _ }) ->
+                           used binding.pvb_expr
+                       | Some (Pvc_constraint { locally_abstract_univars = []; _ } | Pvc_coercion _) | None -> false)
+                     bindings ->
+                true
+            | false, _ -> super#expression expression found
+        end
+      in
+      match (parameters, slots, rigid#expression rest false) with
+      | `Open, _ :: _ :: _, _ | `Open, [ _ ], true ->
           let loc = value.pexp_loc in
           {
             value with
@@ -82,7 +109,7 @@ let kept pattern value rest =
               attribute ~loc ~name:{ txt = mark; loc } ~payload:(PStr [ pstr_eval ~loc (estring ~loc name) [] ])
               :: value.pexp_attributes;
           }
-      | (`Open | `Closed), _ -> value)
+      | (`Open | `Closed), _, _ -> value)
     named
 
 let instantiated items =
